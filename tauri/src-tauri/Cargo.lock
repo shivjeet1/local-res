@@ -4458,6 +4458,7 @@ dependencies = [
  "argon2",
  "bcrypt",
  "cuid2",
+ "iota_stronghold",
  "jsonwebtoken",
  "r2d2",
  "r2d2_sqlite",

@@ -4,7 +4,8 @@ use crate::auth_state::{AuthState, SessionInfo};
 use crate::db::{orders as db, DbPool};
 use crate::error::ApiResponse;
 use crate::models::order::{
-    AddItemPayload, CreateOrderPayload, Order, UpdateOrderItemPayload,
+    AddItemPayload, CreateOrderPayload, DiscountOrderPayload, Order, PayOrderPayload,
+    RefundOrderPayload, SplitOrderPayload, UpdateOrderItemPayload,
     UpdateOrderNotesPayload, UpdateOrderStatusPayload,
 };
 use crate::sync_trigger::SyncTrigger;
@@ -25,6 +26,24 @@ pub async fn list_open_orders(
     tauri::async_runtime::spawn_blocking(move || {
         let conn = pool.get().map_err(|e| e.to_string())?;
         db::list_open_orders(&*conn, &restaurant_id)
+            .map(ApiResponse::ok)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_recent_orders(
+    limit: Option<i64>,
+    auth: State<'_, AuthState>,
+    pool: State<'_, DbPool>,
+) -> Res<Vec<Order>> {
+    let restaurant_id = session(&auth)?.restaurant_id;
+    let pool = pool.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        db::list_recent_orders(&*conn, &restaurant_id, limit.unwrap_or(50).clamp(1, 200))
             .map(ApiResponse::ok)
             .map_err(|e| e.to_string())
     })
@@ -236,6 +255,97 @@ pub async fn update_order_status(
         )
         .map(ApiResponse::ok)
         .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.is_ok() { trigger.0.try_send(()).ok(); }
+    result
+}
+
+#[tauri::command]
+pub async fn pay_order(
+    payload: PayOrderPayload,
+    auth: State<'_, AuthState>,
+    pool: State<'_, DbPool>,
+    trigger: State<'_, SyncTrigger>,
+) -> Res<Order> {
+    let session = session(&auth)?;
+    let pool = pool.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        db::pay_order(&*conn, &session.restaurant_id, &session.user.role, &payload)
+            .map(ApiResponse::ok)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.is_ok() { trigger.0.try_send(()).ok(); }
+    result
+}
+
+#[tauri::command]
+pub async fn discount_order(
+    payload: DiscountOrderPayload,
+    auth: State<'_, AuthState>,
+    pool: State<'_, DbPool>,
+    trigger: State<'_, SyncTrigger>,
+) -> Res<Order> {
+    let session = session(&auth)?;
+    let pool = pool.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        db::discount_order(&*conn, &session.restaurant_id, &session.user.role, &payload)
+            .map(ApiResponse::ok)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.is_ok() { trigger.0.try_send(()).ok(); }
+    result
+}
+
+#[tauri::command]
+pub async fn split_order(
+    payload: SplitOrderPayload,
+    auth: State<'_, AuthState>,
+    pool: State<'_, DbPool>,
+    trigger: State<'_, SyncTrigger>,
+) -> Res<Order> {
+    let session = session(&auth)?;
+    let pool = pool.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        db::split_order(
+            &*conn,
+            &session.restaurant_id,
+            &session.user.role,
+            payload.device_id.as_deref().unwrap_or(&session.device_id),
+            &session.user.id,
+            &payload,
+        )
+        .map(ApiResponse::ok)
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.is_ok() { trigger.0.try_send(()).ok(); }
+    result
+}
+
+#[tauri::command]
+pub async fn refund_order(
+    payload: RefundOrderPayload,
+    auth: State<'_, AuthState>,
+    pool: State<'_, DbPool>,
+    trigger: State<'_, SyncTrigger>,
+) -> Res<Order> {
+    let session = session(&auth)?;
+    let pool = pool.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        db::refund_order(&*conn, &session.restaurant_id, &session.user.role, &payload)
+            .map(ApiResponse::ok)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?;

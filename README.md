@@ -5,9 +5,15 @@ A full-stack, monorepo-based Point of Sale (POS) and Restaurant Management Syste
 ## Features
 - **Next-Gen UI/UX**: A beautiful, modern Next.js frontend with dark mode, subtle animations, and PWA offline-first support.
 - **Role-Based Interface Adaptation**: Smart, role-specific navigation and layout switching (Admin Sidebar, Staff Top-Nav, Kitchen Full-Screen).
-- **Advanced Admin Analytics Dashboard**: Real-time sales metrics, Recharts-powered 7-day revenue trend graphs, and top items list with one-tap CSV export.
+- **Server-Authoritative Payments**: Cash/Card/UPI, tendered amount and change, server-issued monotonic invoice numbers (`INV-000001`), and printable receipts with reprint.
+- **Bills That Match Real Service**: Split bills across tables, pre-tax discounts, admin refunds with reason, and full audit history.
+- **Shifts & Z-Reports**: Open a drawer with a counted float, close it with a counted drawer, and get expected cash, payment mix, and variance.
+- **Menu Management**: Create/edit products and categories, mark items 86/unavailable, and see the change on every terminal after sync.
+- **Advanced Admin Analytics Dashboard**: Real-time sales metrics, Recharts-powered 7-day revenue trend graphs, top items, discounts/refunds/net totals, and one-tap CSV export.
 - **Kanban Kitchen Display System (KDS)**: Real-time, drag-and-drop full-screen KDS optimized for tablets, featuring live ticket age tracking and color-coded urgency alerts.
 - **GST Toggle**: Easily toggle GST calculations for individual orders directly from the POS cart with live recalculation and confirmation safeguards.
+- **Offline-First Sync**: Per-entity cursors, last-writer-wins conflict resolution, server timestamp clamping, and a dead-letter page for rejected rows with retry/dismiss.
+- **Secure Desktop Session**: The Tauri session lives in a Stronghold vault (Argon2-derived key), and realtime auth uses a short-lived WebSocket ticket instead of putting the session JWT in the URL.
 - **Multi-Tenant Security**: Explicit `restaurantId` scoping on every query, per-restaurant user emails, role guards on every command, and an append-only audit log. The API refuses to start without a strong `JWT_SECRET`.
 
 ## Project Structure
@@ -97,6 +103,32 @@ npm run dev --workspace=ui
 # Run Desktop app (Tauri + Next.js dev server)
 npm run dev --workspace=tauri
 ```
+
+---
+
+## 2b. Testing
+
+```bash
+# TypeScript typecheck across shared/backend/UI
+npm run typecheck
+
+# Backend unit tests (state machine, timezone, CSV, sync contract)
+npm test
+
+# Rust: migrations, FK/snapshot, dirty-row pull guard, and payment/split flow
+cargo test --manifest-path tauri/src-tauri/Cargo.toml --locked
+
+# Two-device sync E2E against a disposable Postgres database.
+# Applies migrations and exercises clock skew, invoices, and splits.
+createdb localres_e2e
+DATABASE_URL=postgresql://localhost/localres_e2e \
+  npm run db:migrate:deploy --workspace=backend
+E2E_DATABASE_URL=postgresql://localhost/localres_e2e \
+  npm run test:e2e --workspace=backend
+```
+
+The E2E test is skipped unless `E2E_DATABASE_URL` is set; CI runs it with a
+Postgres service container.
 
 ---
 

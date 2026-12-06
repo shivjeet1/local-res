@@ -98,7 +98,7 @@ pub async fn auth_user(
         jwt_issued_at: jwt.as_ref().map(|_| crate::db::now_ms()),
     };
     auth.set(session);
-    auth.save(&config.session_path());
+    auth.save(&config.vault_path(), &config.vault_key_material());
 
     Ok(ApiResponse::ok(AuthResult {
         user,
@@ -134,7 +134,12 @@ pub async fn refresh_session(
 
     match sync::refresh_cloud_jwt(&config.cloud_base, &jwt).await {
         Some(token) => {
-            auth.update_jwt(token.clone(), crate::db::now_ms(), &config.session_path());
+            auth.update_jwt(
+                token.clone(),
+                crate::db::now_ms(),
+                &config.vault_path(),
+                &config.vault_key_material(),
+            );
             Ok(ApiResponse::ok(token))
         }
         None => Ok(ApiResponse::err(
@@ -150,6 +155,7 @@ pub async fn logout(
     config: State<'_, AppConfig>,
 ) -> Res<()> {
     auth.clear();
-    AuthState::clear_persisted(&config.session_path());
+    AuthState::clear_persisted(&config.vault_path());
+    AuthState::clear_persisted(&config.legacy_session_path());
     Ok(ApiResponse::ok(()))
 }

@@ -2,6 +2,7 @@
 
 pub mod orders;
 pub mod products;
+pub mod sync_issues;
 pub mod tables;
 pub mod users;
 
@@ -17,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/003_add_apply_gst.sql"),
     include_str!("../../migrations/004_sync_integrity.sql"),
     include_str!("../../migrations/005_product_synced_at.sql"),
+    include_str!("../../migrations/006_payments_sync_issues.sql"),
 ];
 
 pub fn init_pool(db_path: &Path) -> Result<DbPool, String> {

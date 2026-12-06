@@ -11,6 +11,10 @@ export interface User {
 export type OrderStatus =
   | "OPEN" | "SENT_TO_KITCHEN" | "READY" | "DELIVERED" | "COMPLETED" | "VOIDED";
 
+export type PaymentMethod = "CASH" | "CARD" | "UPI";
+
+export const PAYMENT_METHODS: PaymentMethod[] = ["CASH", "CARD", "UPI"];
+
 export interface OrderItem {
   id: string; restaurantId: string; orderId: string; productId: string;
   deviceId: string; quantity: number; unitPriceCents: number;
@@ -24,6 +28,12 @@ export interface Order {
   userId: string; deviceId: string; status: OrderStatus;
   notes: string | null; applyGst: boolean; subtotalCents: number; taxCents: number;
   totalCents: number; paidAt: number | null;
+  paymentMethod: PaymentMethod | null;
+  tenderedCents: number | null; changeCents: number | null;
+  invoiceNumber: string | null;
+  discountCents: number; discountReason: string | null;
+  refundedCents: number; refundedAt: number | null; refundReason: string | null;
+  parentOrderId: string | null;
   createdAt: number; updatedAt: number;
   deletedAt: number | null; syncedAt: number | null;
   items: OrderItem[];

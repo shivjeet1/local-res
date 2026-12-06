@@ -86,6 +86,8 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
       { href: "/pos", label: "Orders", short: "POS", exact: true },
       { href: "/pos/menu", label: "Menu", short: "MENU" },
       { href: "/pos/admin/users", label: "Users", short: "USR" },
+      { href: "/pos/shifts", label: "Shifts", short: "SHFT" },
+      { href: "/pos/sync-issues", label: "Sync Issues", short: "SYNC" },
       // The prompt asks for Reports, Settings, but those routes might not exist yet. We'll map them to admin root for now.
     ];
   } else if (isStaff) {

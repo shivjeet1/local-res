@@ -68,3 +68,64 @@ export function canTransition(role: Role, from: OrderStatus, to: OrderStatus): b
 export function isTerminal(status: OrderStatus): boolean {
   return status === "COMPLETED" || status === "VOIDED";
 }
+
+export const PAYMENT_METHODS = ["CASH", "CARD", "UPI"] as const;
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+/** Invoice numbers are restaurant-scoped and monotonic, e.g. INV-000042. */
+export function formatInvoiceNumber(seq: number): string {
+  return `INV-${String(seq).padStart(6, "0")}`;
+}
+
+export function assertTender(paymentMethod: PaymentMethod, totalCents: number, tendered: number) {
+  if (paymentMethod === "CASH" && tendered < totalCents) {
+    throw new HttpError(400, "Tendered cash is less than the total");
+  }
+  return Math.max(0, tendered - totalCents);
+}
+
+export interface MoneyLine {
+  quantity:       number;
+  unitPriceCents: number;
+  taxRatePct:     number;
+}
+
+/**
+ * The one money calculation used by HTTP, RPC, and sync. A discount reduces
+ * the subtotal before tax, and tax is scaled proportionally so a 100-rupee
+ * discount cannot leave more tax than the discounted bill.
+ */
+export function computeTotals(
+  items: MoneyLine[],
+  opts: { applyGst: boolean; discountCents?: number },
+): { subtotalCents: number; taxCents: number; totalCents: number; discountCents: number } {
+  const subtotalCents = items.reduce(
+    (sum, item) => sum + item.unitPriceCents * item.quantity,
+    0,
+  );
+  const discountCents = Math.max(
+    0,
+    Math.min(Math.trunc(opts.discountCents ?? 0), subtotalCents),
+  );
+
+  let taxCents = 0;
+  if (opts.applyGst) {
+    const grossTax = items.reduce(
+      (sum, item) => sum + Math.floor(
+        (item.unitPriceCents * item.quantity * item.taxRatePct) / 100,
+      ),
+      0,
+    );
+    const net = subtotalCents - discountCents;
+    taxCents = subtotalCents > 0
+      ? Math.floor((grossTax * net) / subtotalCents)
+      : 0;
+  }
+
+  return {
+    subtotalCents,
+    taxCents,
+    totalCents: subtotalCents - discountCents + taxCents,
+    discountCents,
+  };
+}

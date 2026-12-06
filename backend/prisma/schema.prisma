@@ -16,14 +16,16 @@ datasource db {
 // ─────────────────────────────────────────
 
 model Restaurant {
-  id        String   @id
-  name      String
-  slug      String   @unique
-  timezone  String   @default("Asia/Kolkata")
-  currency  String   @default("₹")
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt       @map("updated_at")
-  deletedAt DateTime?                 @map("deleted_at")
+  id         String   @id
+  name       String
+  slug       String   @unique
+  timezone   String   @default("Asia/Kolkata")
+  currency   String   @default("₹")
+  /// Monotonic invoice counter. Incremented inside the payment transaction.
+  invoiceSeq Int      @default(0) @map("invoice_seq")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt       @map("updated_at")
+  deletedAt  DateTime?                 @map("deleted_at")
 
   users      User[]
   categories Category[]
@@ -32,6 +34,7 @@ model Restaurant {
   orders     Order[]
   devices    Device[]
   auditLogs  AuditLog[]
+  shifts     Shift[]
 
   @@map("restaurants")
 }
@@ -169,6 +172,19 @@ model Order {
   subtotalCents Int         @default(0) @map("subtotal_cents")
   taxCents      Int         @default(0) @map("tax_cents")
   totalCents    Int         @default(0) @map("total_cents")
+  /// Discount applied to the subtotal before tax.
+  discountCents Int         @default(0) @map("discount_cents")
+  discountReason String?    @map("discount_reason")
+  /// Set when the order is paid. Invoice numbers are assigned server-side.
+  paymentMethod String?     @map("payment_method")
+  tenderedCents Int?        @map("tendered_cents")
+  changeCents   Int?        @map("change_cents")
+  invoiceNumber String?     @map("invoice_number")
+  refundedCents Int         @default(0) @map("refunded_cents")
+  refundedAt    DateTime?   @map("refunded_at")
+  refundReason  String?     @map("refund_reason")
+  /// Set when this order is a split from another bill.
+  parentOrderId String?     @map("parent_order_id")
   paidAt        DateTime?   @map("paid_at")
   createdAt     DateTime    @default(now()) @map("created_at")
   updatedAt     DateTime    @updatedAt       @map("updated_at")
@@ -180,11 +196,34 @@ model Order {
   user       User             @relation(fields: [userId], references: [id])
   items      OrderItem[]
 
+  @@unique([restaurantId, invoiceNumber])
   @@index([restaurantId])
   @@index([status])
   @@index([updatedAt])   // sync pull uses this
   @@index([deviceId])
+  @@index([paidAt])
   @@map("orders")
+}
+
+// A cash-drawer session. A shift is opened at the start of service and closed
+// with a Z-report; payments are attributed by paidAt between the two times.
+model Shift {
+  id                String    @id
+  restaurantId      String    @map("restaurant_id")
+  openedByUserId    String    @map("opened_by_user_id")
+  openedAt          DateTime  @map("opened_at")
+  openingFloatCents Int       @default(0) @map("opening_float_cents")
+  closedByUserId    String?   @map("closed_by_user_id")
+  closedAt          DateTime? @map("closed_at")
+  countedCents      Int?      @map("counted_cents")
+  notes             String?
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt       @map("updated_at")
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id])
+
+  @@index([restaurantId, closedAt])
+  @@map("shifts")
 }
 
 model OrderItem {

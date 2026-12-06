@@ -38,8 +38,20 @@ impl AppConfig {
         Ok(Self { data_dir, cloud_base })
     }
 
-    pub fn session_path(&self) -> PathBuf {
+    pub fn vault_path(&self) -> PathBuf {
+        self.data_dir.join("session.hold")
+    }
+
+    /// Pre-Stronghold plaintext session file, migrated and removed on startup.
+    pub fn legacy_session_path(&self) -> PathBuf {
         self.data_dir.join("session.json")
+    }
+
+    /// Stable installation material used to derive the vault key. Device id
+    /// persists across restarts and is never synced.
+    pub fn vault_key_material(&self) -> String {
+        let device = self.device_id().unwrap_or_else(|_| "fallback-device".to_string());
+        format!("local-res|{device}|session-v1")
     }
 
     pub fn device_id(&self) -> Result<String, String> {

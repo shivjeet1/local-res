@@ -7,10 +7,12 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/domain/*.test.ts src/lib/*.test.ts",
+    "test:e2e": "tsx --test src/e2e/*.test.ts",
     "start": "node dist/app.js",
     "db:push": "prisma db push",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
+    "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "tsx src/prisma/seed.ts"
   },
   "dependencies": {

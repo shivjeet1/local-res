@@ -11,7 +11,10 @@ import { requireAuth } from "../auth/auth.service.js";
 import { createId } from "@paralleldrive/cuid2";
 import { broadcastToRestaurant } from "../realtime.js";
 import { audit } from "../audit.js";
-import { assertOrderEditable, assertTransition, ORDER_STATUSES } from "../domain/orders.js";
+import {
+  assertOrderEditable, assertTransition, computeTotals, formatInvoiceNumber,
+  assertTender, ORDER_STATUSES, PAYMENT_METHODS,
+} from "../domain/orders.js";
 import { HttpError } from "../lib/http-error.js";
 
 const RpcSchema = z.object({
@@ -67,6 +70,31 @@ const VoidOrder = z.object({
   orderId: z.string().min(1),
 });
 
+const PayOrder = z.object({
+  orderId:        z.string().min(1),
+  paymentMethod:  z.enum(PAYMENT_METHODS),
+  tenderedCents:  z.number().int().nonnegative().nullable().optional(),
+});
+
+const DiscountOrder = z.object({
+  orderId:       z.string().min(1),
+  discountCents: z.number().int().nonnegative(),
+  reason:        z.string().max(500).nullable().optional(),
+});
+
+const SplitOrder = z.object({
+  orderId:  z.string().min(1),
+  itemIds:  z.array(z.string().min(1)).min(1),
+  tableId:  z.string().min(1).nullable().optional(),
+  deviceId: z.string().min(1).optional(),
+});
+
+const RefundOrder = z.object({
+  orderId:     z.string().min(1),
+  amountCents: z.number().int().positive().optional(),
+  reason:      z.string().min(1).max(500),
+});
+
 type Tx = Prisma.TransactionClient;
 
 async function loadOrder(orderId: string, restaurantId: string) {
@@ -88,20 +116,17 @@ async function recalcTotals(tx: Tx, orderId: string, restaurantId: string) {
     select: { quantity: true, unitPriceCents: true, taxRatePct: true },
   });
 
-  let subtotal = 0;
-  let tax = 0;
-  for (const item of items) {
-    const lineTotal = item.unitPriceCents * item.quantity;
-    subtotal += lineTotal;
-    if (order.applyGst) tax += Math.floor(lineTotal * item.taxRatePct / 100);
-  }
+  const totals = computeTotals(items, {
+    applyGst:      order.applyGst,
+    discountCents: order.discountCents,
+  });
 
   return tx.order.update({
     where: { id: orderId },
     data: {
-      subtotalCents: subtotal,
-      taxCents:      tax,
-      totalCents:    subtotal + tax,
+      subtotalCents: totals.subtotalCents,
+      taxCents:      totals.taxCents,
+      totalCents:    totals.totalCents,
       updatedAt:     new Date(),
       syncedAt:      new Date(),
     },
@@ -266,6 +291,9 @@ export async function rpcRoutes(app: FastifyInstance) {
 
         case "update_order_status": {
           const { payload } = UpdateStatus.parse(args);
+          if (payload.status === "COMPLETED") {
+            throw new HttpError(400, "Use pay_order to collect payment and complete an order");
+          }
           const order = await loadOrder(payload.orderId, restaurantId);
           assertTransition(role, order.status, payload.status);
 
@@ -273,7 +301,6 @@ export async function rpcRoutes(app: FastifyInstance) {
             where: { id: payload.orderId, restaurantId, status: order.status, deletedAt: null },
             data: {
               status: payload.status,
-              ...(payload.status === "COMPLETED" && !order.paidAt ? { paidAt: new Date() } : {}),
               updatedAt: new Date(),
               syncedAt:  new Date(),
             },
@@ -366,6 +393,193 @@ export async function rpcRoutes(app: FastifyInstance) {
           await audit({
             restaurantId, userId, action: "order.gst", entityType: "order",
             entityId: payload.orderId, before: { applyGst: order.applyGst }, after: { applyGst: payload.applyGst },
+          });
+          broadcastToRestaurant(restaurantId, "order");
+          return reply.send({ success: true, data: updated });
+        }
+
+        case "pay_order": {
+          const p = PayOrder.parse(args);
+          const order = await loadOrder(p.orderId, restaurantId);
+          if (order.status === "COMPLETED") throw new HttpError(409, "Order is already paid");
+          assertTransition(role, order.status, "COMPLETED");
+
+          const paid = await prisma.$transaction(async (tx) => {
+            const current = await tx.order.findFirst({
+              where: { id: p.orderId, restaurantId, deletedAt: null },
+            });
+            if (!current || current.status !== order.status) {
+              throw new HttpError(409, "Order changed concurrently; refresh and retry");
+            }
+            const items = await tx.orderItem.findMany({
+              where: { orderId: p.orderId, restaurantId, deletedAt: null },
+              select: { quantity: true, unitPriceCents: true, taxRatePct: true },
+            });
+            const totals = computeTotals(items, {
+              applyGst: current.applyGst, discountCents: current.discountCents,
+            });
+            const tendered = p.tenderedCents ?? totals.totalCents;
+            const change = assertTender(p.paymentMethod, totals.totalCents, tendered);
+
+            const rows = await tx.$queryRaw<Array<{ invoice_seq: number }>>`
+              UPDATE restaurants
+              SET invoice_seq = invoice_seq + 1
+              WHERE id = ${restaurantId}
+              RETURNING invoice_seq`;
+            const invoiceNumber = formatInvoiceNumber(Number(rows[0]?.invoice_seq ?? 0));
+
+            return tx.order.update({
+              where: { id: p.orderId },
+              data: {
+                status:        "COMPLETED",
+                subtotalCents: totals.subtotalCents,
+                taxCents:      totals.taxCents,
+                totalCents:    totals.totalCents,
+                discountCents: totals.discountCents,
+                paymentMethod: p.paymentMethod,
+                tenderedCents: tendered,
+                changeCents:   change,
+                invoiceNumber,
+                paidAt:        new Date(),
+                updatedAt:     new Date(),
+                syncedAt:      new Date(),
+              },
+              include: { items: { where: { deletedAt: null }, include: { product: true } }, table: true },
+            });
+          });
+
+          await audit({
+            restaurantId, userId, action: "order.pay", entityType: "order",
+            entityId: p.orderId,
+            after: {
+              invoiceNumber: paid.invoiceNumber, paymentMethod: p.paymentMethod,
+              totalCents: paid.totalCents, tenderedCents: paid.tenderedCents,
+              changeCents: paid.changeCents,
+            },
+          });
+          broadcastToRestaurant(restaurantId, "order");
+          return reply.send({ success: true, data: paid });
+        }
+
+        case "discount_order": {
+          const p = DiscountOrder.parse(args);
+          const order = await loadOrder(p.orderId, restaurantId);
+          if (order.status !== "OPEN") throw new HttpError(409, "Only OPEN orders can be discounted");
+
+          const updated = await prisma.$transaction(async (tx) => {
+            const items = await tx.orderItem.findMany({
+              where: { orderId: p.orderId, restaurantId, deletedAt: null },
+              select: { quantity: true, unitPriceCents: true, taxRatePct: true },
+            });
+            const totals = computeTotals(items, {
+              applyGst: order.applyGst, discountCents: p.discountCents,
+            });
+            await tx.order.update({
+              where: { id: p.orderId },
+              data: {
+                discountCents:  totals.discountCents,
+                discountReason: p.reason ?? null,
+                updatedAt: new Date(), syncedAt: new Date(),
+              },
+            });
+            return recalcTotals(tx, p.orderId, restaurantId);
+          });
+
+          await audit({
+            restaurantId, userId, action: "order.discount", entityType: "order",
+            entityId: p.orderId,
+            before: { discountCents: order.discountCents },
+            after:  { discountCents: updated.discountCents, reason: p.reason ?? null },
+          });
+          broadcastToRestaurant(restaurantId, "order");
+          return reply.send({ success: true, data: updated });
+        }
+
+        case "split_order": {
+          const p = SplitOrder.parse(args);
+          const order = await loadOrder(p.orderId, restaurantId);
+          if (order.status !== "OPEN") throw new HttpError(409, "Only OPEN orders can be split");
+          if (p.tableId) {
+            const table = await prisma.restaurantTable.findFirst({
+              where: { id: p.tableId, restaurantId, deletedAt: null },
+              select: { id: true },
+            });
+            if (!table) throw new HttpError(400, "Invalid table");
+          }
+
+          const items = await prisma.orderItem.findMany({
+            where: { orderId: p.orderId, restaurantId, deletedAt: null },
+            select: { id: true },
+          });
+          const wanted = new Set(p.itemIds);
+          if (![...wanted].every((id) => items.some((item) => item.id === id))) {
+            throw new HttpError(400, "One or more items do not belong to this order");
+          }
+          if (wanted.size >= items.length) {
+            throw new HttpError(400, "Leave at least one item on the original bill");
+          }
+
+          const newId = createId();
+          const now = new Date();
+          const split = await prisma.$transaction(async (tx) => {
+            await tx.order.create({
+              data: {
+                id: newId, restaurantId,
+                tableId: p.tableId === undefined ? order.tableId : p.tableId,
+                userId, deviceId: p.deviceId ?? order.deviceId,
+                status: "OPEN",
+                notes: `Split from #${p.orderId.slice(-6).toUpperCase()}`,
+                applyGst: order.applyGst,
+                discountCents: 0,
+                parentOrderId: p.orderId,
+                syncedAt: now,
+              },
+            });
+            await tx.orderItem.updateMany({
+              where: { id: { in: p.itemIds }, orderId: p.orderId, restaurantId, deletedAt: null },
+              data:  { orderId: newId, updatedAt: now, syncedAt: now },
+            });
+            await recalcTotals(tx, p.orderId, restaurantId);
+            return recalcTotals(tx, newId, restaurantId);
+          });
+
+          await audit({
+            restaurantId, userId, action: "order.split", entityType: "order",
+            entityId: p.orderId,
+            after: { newOrderId: newId, itemIds: p.itemIds },
+          });
+          broadcastToRestaurant(restaurantId, "order");
+          return reply.code(201).send({ success: true, data: split });
+        }
+
+        case "refund_order": {
+          if (role !== "ADMIN") throw new HttpError(403, "Only an admin can refund an order");
+          const p = RefundOrder.parse(args);
+          const order = await loadOrder(p.orderId, restaurantId);
+          if (order.status !== "COMPLETED") {
+            throw new HttpError(409, "Only paid orders can be refunded");
+          }
+          const remaining = order.totalCents - order.refundedCents;
+          const amount = p.amountCents ?? remaining;
+          if (remaining <= 0) throw new HttpError(409, "Order is already fully refunded");
+          if (amount > remaining) {
+            throw new HttpError(400, `Refund exceeds the remaining ${remaining} cents`);
+          }
+
+          const updated = await prisma.order.update({
+            where: { id: p.orderId },
+            data: {
+              refundedCents: order.refundedCents + amount,
+              refundedAt:    new Date(),
+              refundReason:  p.reason,
+              updatedAt:     new Date(),
+              syncedAt:      new Date(),
+            },
+          });
+          await audit({
+            restaurantId, userId, action: "order.refund", entityType: "order",
+            entityId: p.orderId,
+            after: { amountCents: amount, reason: p.reason, refundedCents: updated.refundedCents },
           });
           broadcastToRestaurant(restaurantId, "order");
           return reply.send({ success: true, data: updated });

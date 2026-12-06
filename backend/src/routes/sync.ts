@@ -14,7 +14,7 @@ import { requireAuth } from "../auth/auth.service.js";
 import { broadcastToRestaurant } from "../realtime.js";
 import { audit } from "../audit.js";
 import { HttpError } from "../lib/http-error.js";
-import { assertTransition } from "../domain/orders.js";
+import { assertTransition, computeTotals, formatInvoiceNumber, assertTender } from "../domain/orders.js";
 import type { JwtPayload } from "../auth/auth.service.js";
 import {
   PushSchema, CursorsSchema, ENTITIES, type Entity,
@@ -53,6 +53,11 @@ const orderOut = (o: Row) => ({
   id: o.id, restaurantId: o.restaurantId, tableId: o.tableId, userId: o.userId,
   deviceId: o.deviceId, status: o.status, notes: o.notes, applyGst: o.applyGst,
   subtotalCents: o.subtotalCents, taxCents: o.taxCents, totalCents: o.totalCents,
+  discountCents: o.discountCents ?? 0, discountReason: o.discountReason ?? null,
+  paymentMethod: o.paymentMethod ?? null, tenderedCents: o.tenderedCents ?? null,
+  changeCents: o.changeCents ?? null, invoiceNumber: o.invoiceNumber ?? null,
+  refundedCents: o.refundedCents ?? 0, refundedAt: ms(o.refundedAt),
+  refundReason: o.refundReason ?? null, parentOrderId: o.parentOrderId ?? null,
   paidAt: ms(o.paidAt), createdAt: ms(o.createdAt), updatedAt: ms(o.updatedAt),
   deletedAt: ms(o.deletedAt),
 });
@@ -150,24 +155,67 @@ async function recalcOrder(orderId: string, restaurantId: string): Promise<Row |
     select: { quantity: true, unitPriceCents: true, taxRatePct: true },
   });
 
-  let subtotal = 0;
-  let tax = 0;
-  for (const item of items) {
-    const line = item.unitPriceCents * item.quantity;
-    subtotal += line;
-    if (order.applyGst) tax += Math.floor(line * item.taxRatePct / 100);
-  }
+  const totals = computeTotals(items, {
+    applyGst:      order.applyGst,
+    discountCents: order.discountCents,
+  });
 
+  // Timestamps are bumped so both directions of a conflict converge: the
+  // canonical totals always sort after the device row that triggered them.
   const nextUpdatedAt = new Date(Math.max(Date.now(), order.updatedAt.getTime() + 1));
-  return prisma.order.update({
-    where: { id: orderId },
-    data: {
-      subtotalCents: subtotal,
-      taxCents: tax,
-      totalCents: subtotal + tax,
-      updatedAt: nextUpdatedAt,
-      syncedAt: new Date(),
-    },
+
+  return prisma.$transaction(async (tx) => {
+    let invoiceNumber = order.invoiceNumber;
+    let tenderedCents = order.tenderedCents;
+    let changeCents   = order.changeCents;
+
+    if (order.status === "COMPLETED") {
+      tenderedCents ??= totals.totalCents;
+      changeCents = assertTender(
+        (order.paymentMethod as "CASH" | "CARD" | "UPI" | null) ?? "CASH",
+        totals.totalCents,
+        tenderedCents,
+      );
+
+      // Invoice numbers are always issued by the server. A device that went
+      // offline gets a provisional receipt, then pulls the canonical number.
+      if (!invoiceNumber) {
+        const rows = await tx.$queryRaw<Array<{ invoice_seq: number }>>`
+          UPDATE restaurants
+          SET invoice_seq = invoice_seq + 1
+          WHERE id = ${restaurantId}
+          RETURNING invoice_seq`;
+        const candidate = formatInvoiceNumber(Number(rows[0]?.invoice_seq ?? 0));
+        const claimed = await tx.order.updateMany({
+          where: { id: orderId, restaurantId, invoiceNumber: null },
+          data:  { invoiceNumber: candidate },
+        });
+        if (claimed.count > 0) {
+          invoiceNumber = candidate;
+        } else {
+          const fresh = await tx.order.findFirst({
+            where: { id: orderId, restaurantId },
+            select: { invoiceNumber: true },
+          });
+          invoiceNumber = fresh?.invoiceNumber ?? candidate;
+        }
+      }
+    }
+
+    return tx.order.update({
+      where: { id: orderId },
+      data: {
+        subtotalCents: totals.subtotalCents,
+        taxCents:      totals.taxCents,
+        totalCents:    totals.totalCents,
+        discountCents: totals.discountCents,
+        ...(order.status === "COMPLETED"
+          ? { tenderedCents, changeCents, invoiceNumber }
+          : {}),
+        updatedAt:     nextUpdatedAt,
+        syncedAt:      new Date(),
+      },
+    });
   });
 }
 
@@ -275,8 +323,44 @@ export async function syncRoutes(app: FastifyInstance) {
           if (existing.status !== row.status) {
             throw new Error(`Cannot reopen a ${existing.status} order`);
           }
-          // Financial record is immutable: return the canonical row instead of
-          // accepting changed totals/notes from a device.
+
+          // Refunds are the one financial mutation allowed after completion.
+          // They are admin-only, cumulative (never regress), cannot exceed the
+          // bill, and require a reason for the audit trail.
+          const alreadyRefunded = existing.refundedCents ?? 0;
+          if (existing.status === "COMPLETED" && row.refundedCents > alreadyRefunded) {
+            if (role !== "ADMIN") throw new Error("Only admins can refund an order");
+            if (row.refundedCents > existing.totalCents) {
+              throw new Error("Refund exceeds the order total");
+            }
+            if (!row.refundReason?.trim()) {
+              throw new Error("A refund reason is required");
+            }
+            const refunded = await prisma.order.update({
+              where: { id: existing.id },
+              data: {
+                refundedCents: row.refundedCents,
+                refundedAt:    clampDate(row.refundedAt) ?? new Date(),
+                refundReason:  row.refundReason,
+                updatedAt:     new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
+                syncedAt:      new Date(),
+              },
+            });
+            await audit({
+              restaurantId, userId, action: "order.refund", entityType: "order",
+              entityId: existing.id,
+              before: { refundedCents: alreadyRefunded },
+              after: {
+                refundedCents: refunded.refundedCents,
+                reason: refunded.refundReason,
+              },
+            });
+            updates.orders.push(orderOut(refunded));
+            continue;
+          }
+
+          // Otherwise the financial record is immutable: return the canonical
+          // row instead of accepting changed totals/notes from a device.
           updates.orders.push(orderOut(existing));
           continue;
         }
@@ -299,6 +383,26 @@ export async function syncRoutes(app: FastifyInstance) {
         const orderUserId = existing
           ? existing.userId
           : ((await ownsUser(restaurantId, row.userId)) ? row.userId : userId);
+
+        // Completion is the one transition that carries payment facts. The
+        // invoice number and change are recomputed by recalcOrder, never taken
+        // from the device.
+        if (row.status === "COMPLETED" && !existing?.paymentMethod && !row.paymentMethod) {
+          throw new Error("A completed order must include a payment method");
+        }
+        const completing = row.status === "COMPLETED" &&
+          (!existing || existing.status !== "COMPLETED");
+
+        // Splits create a brand new bill, so the parent must already exist in
+        // this restaurant (the original bill is pushed in the same batch).
+        if (!existing && row.parentOrderId) {
+          const parent = await prisma.order.findFirst({
+            where: { id: row.parentOrderId, restaurantId },
+            select: { id: true },
+          });
+          if (!parent) throw new Error("Parent order does not belong to this restaurant");
+        }
+
         // Completing an order must always stamp a payment time; reports use it.
         const paidAt = row.status === "COMPLETED"
           ? (frozen ? existing!.paidAt ?? new Date() : clampDate(row.paidAt) ?? new Date())
@@ -314,6 +418,17 @@ export async function syncRoutes(app: FastifyInstance) {
           subtotalCents: frozen ? existing!.subtotalCents : row.subtotalCents,
           taxCents:      frozen ? existing!.taxCents : row.taxCents,
           totalCents:    frozen ? existing!.totalCents : row.totalCents,
+          discountCents:  frozen ? existing!.discountCents : row.discountCents,
+          discountReason: frozen ? existing!.discountReason : row.discountReason,
+          paymentMethod:  frozen && !completing
+            ? existing!.paymentMethod
+            : completing ? row.paymentMethod : existing?.paymentMethod ?? null,
+          tenderedCents:  frozen && !completing
+            ? existing!.tenderedCents
+            : completing ? row.tenderedCents : existing?.tenderedCents ?? null,
+          changeCents:    frozen ? existing!.changeCents : null, // recomputed server-side
+          invoiceNumber:  existing?.invoiceNumber ?? null,       // server-issued only
+          parentOrderId:  existing?.parentOrderId ?? row.parentOrderId,
           paidAt,
           updatedAt:     clampDate(row.updatedAt)!,
           deletedAt:     clampDate(row.deletedAt),
@@ -326,6 +441,10 @@ export async function syncRoutes(app: FastifyInstance) {
                 tableId: data.tableId, status: data.status, notes: data.notes,
                 applyGst: data.applyGst, subtotalCents: data.subtotalCents,
                 taxCents: data.taxCents, totalCents: data.totalCents,
+                discountCents: data.discountCents, discountReason: data.discountReason,
+                paymentMethod: data.paymentMethod, tenderedCents: data.tenderedCents,
+                changeCents: data.changeCents, invoiceNumber: data.invoiceNumber,
+                parentOrderId: data.parentOrderId,
                 paidAt: data.paidAt, updatedAt: data.updatedAt,
                 deletedAt: data.deletedAt, syncedAt: data.syncedAt,
               },
@@ -382,6 +501,20 @@ export async function syncRoutes(app: FastifyInstance) {
           continue;
         }
 
+        // A split moves a line to a different OPEN bill. Both source and
+        // target must be editable, and the source is recalculated below.
+        const moving = Boolean(existing && existing.orderId !== row.orderId);
+        if (moving) {
+          const source = await prisma.order.findFirst({
+            where: { id: existing!.orderId, restaurantId },
+            select: { status: true, deletedAt: true },
+          });
+          if (!source || source.deletedAt !== null || source.status !== "OPEN") {
+            throw new Error("Cannot move an item off a non-OPEN order");
+          }
+          touchedOrders.add(existing!.orderId);
+        }
+
         // Only new lines need the live product. Existing lines keep their
         // historical snapshot, so editing a quantity still works after the
         // product is deleted or marked unavailable.
@@ -397,6 +530,7 @@ export async function syncRoutes(app: FastifyInstance) {
         const data = {
           quantity:       row.quantity,
           notes:          row.notes,
+          ...(moving ? { orderId: row.orderId } : {}),
           updatedAt:      clampDate(row.updatedAt)!,
           deletedAt:      clampDate(row.deletedAt),
           syncedAt:       new Date(),

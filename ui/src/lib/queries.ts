@@ -12,6 +12,7 @@ export const QK = {
   menu:        (rid: string) => ["menu", rid]           as const,
   tables:      (rid: string) => ["tables", rid]          as const,
   openOrders:  (rid: string) => ["orders", "open", rid] as const,
+  recentOrders: (rid: string) => ["orders", "recent", rid] as const,
   order:       (id: string)  => ["order", id]            as const,
   currentUser: ()            => ["currentUser"]           as const,
 } as const;
@@ -179,6 +180,16 @@ export function useOrder(id: string | null) {
   });
 }
 
+export function useRecentOrders(limit = 50) {
+  const restaurantId = usePosStore((s) => s.restaurantId) ?? "";
+  return useQuery<ipc.Order[]>({
+    queryKey: QK.recentOrders(restaurantId),
+    queryFn:  () => ipc.listRecentOrders(limit),
+    enabled:  !!restaurantId,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useCreateOrderMutation() {
   const qc = useQueryClient();
   const { restaurantId, user, deviceId } = usePosStore((s) => ({
@@ -310,6 +321,102 @@ export function useVoidOrderMutation() {
   });
 }
 
+export function usePayOrderMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: ipc.PayOrderPayload) => ipc.payOrder(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+      qc.invalidateQueries({ queryKey: QK.recentOrders(restaurantId) });
+      toast.success(`Paid · ${order.invoiceNumber ?? "invoice pending sync"}`);
+    },
+    onError: (err: any) => toast.error(err.message || "Payment failed"),
+  });
+}
+
+export function useDiscountOrderMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: ipc.DiscountOrderPayload) => ipc.discountOrder(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+      toast.info(order.discountCents > 0 ? "Discount applied" : "Discount cleared");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to apply discount"),
+  });
+}
+
+export function useSplitOrderMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: ipc.SplitOrderPayload) => ipc.splitOrder(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+      toast.success("Bill split created");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to split bill"),
+  });
+}
+
+export function useRefundOrderMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: ipc.RefundOrderPayload) => ipc.refundOrder(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.recentOrders(restaurantId) });
+      toast.success("Refund recorded");
+    },
+    onError: (err: any) => toast.error(err.message || "Refund failed"),
+  });
+}
+
+export function useSyncRejections(includeDismissed = false) {
+  const jwt = usePosStore((s) => s.jwt);
+  return useQuery<ipc.SyncRejection[]>({
+    queryKey: ["syncRejections", includeDismissed],
+    queryFn:  () => ipc.listSyncRejections(includeDismissed),
+    enabled:  !!jwt,
+    refetchInterval: 15_000,
+  });
+}
+
+export function useRetrySyncRejectionMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => ipc.retrySyncRejection(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["syncRejections"] });
+      qc.invalidateQueries({ queryKey: ["syncStatus"] });
+      toast.info("Rejected row queued for retry");
+    },
+    onError: (err: any) => toast.error(err.message || "Retry failed"),
+  });
+}
+
+export function useDismissSyncRejectionMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => ipc.dismissSyncRejection(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["syncRejections"] });
+      toast.info("Rejection dismissed");
+    },
+    onError: (err: any) => toast.error(err.message || "Dismiss failed"),
+  });
+}
+
 export function useSyncMutation() {
   const restaurantId = usePosStore((s) => s.restaurantId ?? "");
   const qc = useQueryClient();
@@ -392,5 +499,74 @@ export function useCreateUserMutation() {
       toast.success("User created successfully");
     },
     onError: (err: any) => toast.error(err.message || "Failed to create user")
+  });
+}
+
+export function useUpdateProductMutation() {
+  const qc = useQueryClient();
+  const jwt = usePosStore((s) => s.jwt ?? "");
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: ({ id, ...payload }: { id: string } & Partial<ipc.CreateProductPayload> & { isAvailable?: boolean }) =>
+      ipc.updateProduct(jwt, id, payload),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.menu(restaurantId) });
+      toast.success("Menu item updated");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to update menu item"),
+  });
+}
+
+export function useCreateCategoryMutation() {
+  const qc = useQueryClient();
+  const jwt = usePosStore((s) => s.jwt ?? "");
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: { name: string; sortOrder?: number }) =>
+      ipc.createCategory(jwt, payload),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.menu(restaurantId) });
+      toast.success("Category created");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to create category"),
+  });
+}
+
+export function useCurrentShift() {
+  const jwt = usePosStore((s) => s.jwt ?? "");
+  return useQuery({
+    queryKey: ["shift", "current"],
+    queryFn:  () => ipc.fetchCurrentShift(jwt),
+    enabled:  !!jwt,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useOpenShiftMutation() {
+  const qc = useQueryClient();
+  const jwt = usePosStore((s) => s.jwt ?? "");
+  return useMutation({
+    mutationFn: (openingFloatCents: number) => ipc.openShift(jwt, openingFloatCents),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["shift"] });
+      toast.success("Shift opened");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to open shift"),
+  });
+}
+
+export function useCloseShiftMutation() {
+  const qc = useQueryClient();
+  const jwt = usePosStore((s) => s.jwt ?? "");
+  return useMutation({
+    mutationFn: ({ id, countedCents, notes }: { id: string; countedCents: number | null; notes?: string }) =>
+      ipc.closeShift(jwt, id, countedCents, notes),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["shift"] });
+      toast.success("Shift closed and Z-report generated");
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to close shift"),
   });
 }

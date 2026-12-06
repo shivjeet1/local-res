@@ -1,7 +1,7 @@
 // src/routes/auth.ts
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { loginUser, refreshToken, requireAuth } from "../auth/auth.service.js";
+import { loginUser, refreshToken, requireAuth, signWsTicket } from "../auth/auth.service.js";
 
 const LoginSchema = z.object({
   email:    z.string().email(),
@@ -27,5 +27,12 @@ export async function authRoutes(app: FastifyInstance) {
   app.post("/refresh", { preHandler: requireAuth }, async (req, reply) => {
     const token = await refreshToken(req.jwtPayload!.sub);
     return reply.send({ success: true, data: { token } });
+  });
+
+  // POST /auth/ws-ticket — short-lived, single-purpose credential for the
+  // WebSocket handshake. Avoids putting the session JWT in a query string.
+  app.post("/ws-ticket", { preHandler: requireAuth }, async (req, reply) => {
+    const ticket = signWsTicket(req.jwtPayload!);
+    return reply.send({ success: true, data: { ticket, expiresIn: 60 } });
   });
 }

@@ -9,3 +9,4 @@ pub mod tables;
 pub mod auth;
 pub mod printer;
 pub mod export;
+pub mod sync_issues;

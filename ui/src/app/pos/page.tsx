@@ -12,16 +12,21 @@ import {
 import { usePosStore } from "@/lib/store";
 import { centsToDisplay, type Order, type OrderStatus, type Product, type RestaurantTable } from "@/lib/ipc";
 import OrderStatusBadge from "@/components/OrderStatusBadge";
+import PaymentDialog from "@/components/PaymentDialog";
+import DiscountDialog from "@/components/DiscountDialog";
+import SplitDialog from "@/components/SplitDialog";
+import ReceiptDialog from "@/components/ReceiptDialog";
 
 // ── Left: Open orders panel ───────────────────────────────────────────────────
 
 function OrdersPanel({
-  activeId, onSelect, tableMap, tables,
+  activeId, onSelect, tableMap, tables, onOpenReceipts,
 }: {
   activeId: string | null;
   onSelect: (id: string) => void;
   tableMap: Map<string, string>;
   tables: RestaurantTable[];
+  onOpenReceipts: () => void;
 }) {
   const { data: orders = [], isLoading } = useOpenOrders();
   const createOrder = useCreateOrderMutation();
@@ -57,7 +62,17 @@ function OrdersPanel({
     <div className={`w-full md:w-80 flex-col border-r border-border bg-surface-1 flex-shrink-0 md:flex z-10 ${activeId ? "hidden" : "flex"}`}>
       <div className="flex flex-col border-b border-border shadow-sm p-4 gap-3 bg-surface-1">
         <div className="flex items-center justify-between">
-          <span className="font-mono text-xs text-muted tracking-widest font-semibold">ORDERS</span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs text-muted tracking-widest font-semibold">ORDERS</span>
+            {canCreate && (
+              <button
+                onClick={onOpenReceipts}
+                className="font-mono text-[9px] font-bold px-2 py-1 rounded-md text-muted border border-border hover:text-foreground hover:bg-surface-2 transition-all"
+                aria-label="Recent receipts">
+                RECEIPTS
+              </button>
+            )}
+          </div>
           {canCreate && (
             <div className="flex items-center gap-1.5">
               {tables.length > 0 && (
@@ -495,7 +510,16 @@ function OrderNotes({
 
 function CartPanel({
  orderId, productMap, tableMap, showCartOnMobile, setShowCartOnMobile,
-}: { orderId: string; productMap: Map<string, Product>; tableMap: Map<string, string>; showCartOnMobile?: boolean; setShowCartOnMobile?: (v: boolean) => void }) {
+ onSelectOrder, tables,
+}: {
+ orderId: string;
+ productMap: Map<string, Product>;
+ tableMap: Map<string, string>;
+ showCartOnMobile?: boolean;
+ setShowCartOnMobile?: (v: boolean) => void;
+ onSelectOrder?: (id: string) => void;
+ tables: RestaurantTable[];
+}) {
   const { data: orders = [] } = useOpenOrders();
   const order = orders.find(o => o.id === orderId);
 
@@ -503,6 +527,10 @@ function CartPanel({
   const voidOrder    = useVoidOrderMutation();
   const toggleGst    = useToggleGstMutation();
   const user         = usePosStore((s) => s.user);
+
+  const [payOpen, setPayOpen]           = useState(false);
+  const [discountOpen, setDiscountOpen] = useState(false);
+  const [splitOpen, setSplitOpen]       = useState(false);
 
   if (!order) return (
     <div className="w-full md:w-96 flex items-center justify-center md:border-l border-border bg-surface-1 flex-shrink-0 absolute md:relative inset-0 md:inset-auto z-40">
@@ -514,7 +542,7 @@ function CartPanel({
   const canModify   = order.status === "OPEN" && user?.role !== "KITCHEN";
   const canVoid     = ["OPEN","SENT_TO_KITCHEN"].includes(order.status) && user?.role === "ADMIN";
   const canDeliver  = order.status === "READY" && user?.role !== "KITCHEN";
-  const canPay      = order.status === "DELIVERED" && user?.role !== "KITCHEN";
+  const canPay      = ["READY","DELIVERED"].includes(order.status) && user?.role !== "KITCHEN";
   const tableLabel  = order.tableId ? tableMap.get(order.tableId) : null;
 
   return (
@@ -577,6 +605,14 @@ function CartPanel({
           <div className="flex justify-between font-mono text-[12px] text-muted font-medium">
             <span>SUBTOTAL</span><span>{centsToDisplay(order.subtotalCents)}</span>
           </div>
+          {order.discountCents > 0 && (
+            <div className="flex justify-between font-mono text-[12px] font-medium">
+              <span className="text-amber-600">
+                DISCOUNT{order.discountReason ? ` (${order.discountReason})` : ""}
+              </span>
+              <span className="text-amber-600">-{centsToDisplay(order.discountCents)}</span>
+            </div>
+          )}
           <div className="flex justify-between items-center font-mono text-[12px] text-muted font-medium">
             <div className="flex items-center gap-3">
               <span className={order.applyGst !== false ? "text-foreground font-bold" : ""}>GST (TAX)</span>
@@ -609,6 +645,21 @@ function CartPanel({
 
       {/* Actions */}
       <div className="px-6 pb-6 pt-2 space-y-3 flex-shrink-0 bg-surface-1">
+        {canModify && activeItems.length > 0 && (
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => setDiscountOpen(true)}
+              className="py-2.5 rounded-lg font-mono text-[10px] font-bold tracking-widest text-amber-600 border border-amber-500/25 hover:bg-amber-500/10 transition-colors">
+              {order.discountCents > 0 ? "EDIT DISCOUNT" : "DISCOUNT"}
+            </button>
+            <button
+              onClick={() => setSplitOpen(true)}
+              disabled={activeItems.length < 2}
+              className="py-2.5 rounded-lg font-mono text-[10px] font-bold tracking-widest text-accent border border-accent-border hover:bg-accent-dim disabled:opacity-40 transition-colors">
+              SPLIT BILL
+            </button>
+          </div>
+        )}
         {order.status === "OPEN" && canModify && (
           <button
             onClick={() => updateStatus.mutate({ orderId: order.id, status: "SENT_TO_KITCHEN" })}
@@ -641,11 +692,10 @@ function CartPanel({
         )}
         {canPay && (
           <button
-            onClick={() => updateStatus.mutate({ orderId: order.id, status: "COMPLETED" })}
-            disabled={updateStatus.isPending}
+            onClick={() => setPayOpen(true)}
             className="w-full py-4 rounded-xl font-bold font-mono text-[12px] tracking-wide text-background bg-accent transition-all hover:opacity-90 hover:shadow-lg hover:shadow-accent/20 active:scale-[0.98] focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-background flex items-center justify-center gap-2">
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-            MARK PAID
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" /></svg>
+            TAKE PAYMENT · {centsToDisplay(order.totalCents)}
           </button>
         )}
         {canVoid && (
@@ -659,6 +709,21 @@ function CartPanel({
           </button>
         )}
       </div>
+
+      {payOpen && (
+        <PaymentDialog order={order} onClose={() => setPayOpen(false)} />
+      )}
+      {discountOpen && (
+        <DiscountDialog order={order} onClose={() => setDiscountOpen(false)} />
+      )}
+      {splitOpen && (
+        <SplitDialog
+          order={order}
+          tables={tables}
+          onClose={() => setSplitOpen(false)}
+          onSplit={(child) => onSelectOrder?.(child.id)}
+        />
+      )}
     </div>
   );
 }
@@ -694,6 +759,7 @@ function playReadyChime() {
 export default function PosPage() {
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [showCartOnMobile, setShowCartOnMobile] = useState(false);
+  const [showReceipts, setShowReceipts]       = useState(false);
   const [toast, setToast]                 = useState<string | null>(null);
   const toastTimer                        = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -747,10 +813,24 @@ export default function PosPage() {
         </div>
       )}
 
-      <OrdersPanel activeId={activeOrderId} onSelect={setActiveOrderId} tableMap={tableMap} tables={tables ?? []} />
+      <OrdersPanel
+        activeId={activeOrderId}
+        onSelect={setActiveOrderId}
+        tableMap={tableMap}
+        tables={tables ?? []}
+        onOpenReceipts={() => setShowReceipts(true)}
+      />
       <MenuPanel onClearActiveId={() => setActiveOrderId(null)} onAddItem={handleAddItem} activeOrderId={activeOrderId} setShowCartOnMobile={setShowCartOnMobile} />
       {activeOrderId
-        ? <CartPanel orderId={activeOrderId} productMap={productMap} tableMap={tableMap} showCartOnMobile={showCartOnMobile} setShowCartOnMobile={setShowCartOnMobile} />
+        ? <CartPanel
+            orderId={activeOrderId}
+            productMap={productMap}
+            tableMap={tableMap}
+            showCartOnMobile={showCartOnMobile}
+            setShowCartOnMobile={setShowCartOnMobile}
+            onSelectOrder={setActiveOrderId}
+            tables={tables ?? []}
+          />
         : (
           <div className="hidden md:flex w-96 items-center justify-center border-l border-border bg-surface-1 flex-shrink-0">
             <div className="text-center flex flex-col items-center">
@@ -765,6 +845,8 @@ export default function PosPage() {
           </div>
         )
       }
+
+      {showReceipts && <ReceiptDialog onClose={() => setShowReceipts(false)} />}
     </div>
   );
 }

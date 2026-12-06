@@ -148,18 +148,24 @@ export async function adminRoutes(app: FastifyInstance) {
     });
 
     const headers = [
-      "Order ID", "Paid At", "Table", "Status",
-      `Subtotal ${settings.currency}`, `Tax ${settings.currency}`,
-      `Total ${settings.currency}`, "Items",
+      "Order ID", "Invoice", "Paid At", "Table", "Status", "Payment",
+      `Subtotal ${settings.currency}`, `Discount ${settings.currency}`,
+      `Tax ${settings.currency}`, `Total ${settings.currency}`,
+      `Refunded ${settings.currency}`, `Net ${settings.currency}`, "Items",
     ];
     const rows = orders.map(o => [
       o.id,
+      o.invoiceNumber ?? "",
       o.paidAt ? timeFmt.format(o.paidAt) : "",
       o.table?.label ?? "N/A",
       o.status,
+      o.paymentMethod ?? "",
       (o.subtotalCents / 100).toFixed(2),
+      (o.discountCents / 100).toFixed(2),
       (o.taxCents / 100).toFixed(2),
       (o.totalCents / 100).toFixed(2),
+      (o.refundedCents / 100).toFixed(2),
+      ((o.totalCents - o.refundedCents) / 100).toFixed(2),
       o.items.map(i => `${i.quantity}x ${i.productName || i.productId}`).join("; "),
     ]);
 
@@ -184,9 +190,27 @@ export async function adminRoutes(app: FastifyInstance) {
         paidAt:    { gte: start, lte: end },
         deletedAt: null,
       },
-      _sum:   { totalCents: true, taxCents: true, subtotalCents: true },
+      _sum:   {
+        totalCents: true, taxCents: true, subtotalCents: true,
+        discountCents: true, refundedCents: true,
+      },
       _count: { id: true },
     });
+
+    const byMethodRows = await prisma.order.groupBy({
+      by: ["paymentMethod"],
+      where: {
+        restaurantId,
+        status:    "COMPLETED",
+        paidAt:    { gte: start, lte: end },
+        deletedAt: null,
+      },
+      _sum:   { totalCents: true, refundedCents: true },
+      _count: { id: true },
+    });
+
+    const grossCents    = result._sum.totalCents ?? 0;
+    const refundedCents = result._sum.refundedCents ?? 0;
 
     return reply.send({
       success: true,
@@ -195,8 +219,17 @@ export async function adminRoutes(app: FastifyInstance) {
         currency:      settings.currency,
         orderCount:    result._count.id,
         subtotalCents: result._sum.subtotalCents ?? 0,
+        discountCents: result._sum.discountCents ?? 0,
         taxCents:      result._sum.taxCents ?? 0,
-        totalCents:    result._sum.totalCents ?? 0,
+        totalCents:    grossCents,
+        refundedCents,
+        netCents:      grossCents - refundedCents,
+        byMethod: byMethodRows.map(row => ({
+          method:        row.paymentMethod ?? "UNKNOWN",
+          orderCount:    row._count.id,
+          totalCents:    row._sum.totalCents ?? 0,
+          refundedCents: row._sum.refundedCents ?? 0,
+        })),
       },
     });
   });
@@ -218,7 +251,7 @@ export async function adminRoutes(app: FastifyInstance) {
           restaurantId, status: "COMPLETED",
           paidAt: { gte: today.start, lte: today.end }, deletedAt: null,
         },
-        _sum: { totalCents: true },
+        _sum: { totalCents: true, refundedCents: true },
         _count: { id: true },
       }),
       prisma.order.count({
@@ -233,7 +266,7 @@ export async function adminRoutes(app: FastifyInstance) {
           restaurantId, status: "COMPLETED",
           paidAt: { gte: weekStart, lte: weekEnd }, deletedAt: null,
         },
-        select: { paidAt: true, totalCents: true },
+        select: { paidAt: true, totalCents: true, refundedCents: true },
       }),
       prisma.orderItem.findMany({
         where: {
@@ -249,7 +282,7 @@ export async function adminRoutes(app: FastifyInstance) {
       }),
     ]);
 
-    const revenue = todayStats._sum.totalCents ?? 0;
+    const revenue = (todayStats._sum.totalCents ?? 0) - (todayStats._sum.refundedCents ?? 0);
     const orderCount = todayStats._count.id;
     const averageOrderValue = orderCount > 0 ? Math.floor(revenue / orderCount) : 0;
 
@@ -257,7 +290,9 @@ export async function adminRoutes(app: FastifyInstance) {
     for (const order of weekOrders) {
       if (!order.paidAt) continue;
       const key = dateKeyInTimeZone(order.paidAt, settings.timezone);
-      if (trendMap.has(key)) trendMap.set(key, trendMap.get(key)! + order.totalCents);
+      if (trendMap.has(key)) {
+        trendMap.set(key, trendMap.get(key)! + order.totalCents - order.refundedCents);
+      }
     }
 
     const itemCounts = new Map<string, { name: string; qty: number; revenue: number }>();

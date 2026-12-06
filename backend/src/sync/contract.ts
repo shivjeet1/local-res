@@ -18,6 +18,8 @@ export const BaseRow = z.object({
   deletedAt:    z.number().int().nonnegative().nullable().default(null),
 });
 
+export const PAYMENT_METHODS = ["CASH", "CARD", "UPI"] as const;
+
 export const OrderRow = BaseRow.extend({
   tableId:       z.string().nullable().default(null),
   userId:        z.string().min(1),
@@ -28,6 +30,17 @@ export const OrderRow = BaseRow.extend({
   subtotalCents: z.number().int(),
   taxCents:      z.number().int(),
   totalCents:    z.number().int(),
+  discountCents: z.number().int().nonnegative().default(0),
+  discountReason: z.string().nullable().default(null),
+  paymentMethod: z.enum(PAYMENT_METHODS).nullable().default(null),
+  tenderedCents: z.number().int().nonnegative().nullable().default(null),
+  changeCents:   z.number().int().nonnegative().nullable().default(null),
+  /// Device value is advisory only; the server stamps the canonical number.
+  invoiceNumber: z.string().nullable().default(null),
+  refundedCents: z.number().int().nonnegative().default(0),
+  refundedAt:    z.number().int().nonnegative().nullable().default(null),
+  refundReason:  z.string().nullable().default(null),
+  parentOrderId: z.string().nullable().default(null),
   paidAt:        z.number().int().nonnegative().nullable().default(null),
 });
 

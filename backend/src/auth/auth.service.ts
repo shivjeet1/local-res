@@ -41,6 +41,34 @@ export function verifyToken(token: string): JwtPayload {
   }) as JwtPayload;
 }
 
+// WebSocket handshakes cannot set an Authorization header, and putting the
+// long-lived session JWT in a URL leaks it into proxy/access logs and browser
+// history. The client instead exchanges its session for a single-use, 60s
+// ticket which is only valid for the realtime channel (audience "ws").
+const WS_AUDIENCE = "local-res-ws";
+
+export function signWsTicket(payload: JwtPayload): string {
+  return jwt.sign(
+    {
+      sub:          payload.sub,
+      restaurantId: payload.restaurantId,
+      role:         payload.role,
+      typ:          "ws",
+      ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
+    },
+    getConfig().jwtSecret,
+    { expiresIn: "60s", issuer: JWT_ISSUER, audience: WS_AUDIENCE },
+  );
+}
+
+export function verifyWsTicket(token: string): JwtPayload {
+  const payload = jwt.verify(token, getConfig().jwtSecret, {
+    issuer: JWT_ISSUER, audience: WS_AUDIENCE,
+  }) as JwtPayload & { typ?: string };
+  if (payload.typ !== "ws") throw unauthorized("Not a realtime ticket");
+  return payload;
+}
+
 // ── Login / refresh ────────────────────────────────────────────────────────
 
 export async function loginUser(email: string, password: string) {

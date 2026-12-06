@@ -5,6 +5,36 @@ use crate::models::user::UserRole;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PaymentMethod {
+    Cash,
+    Card,
+    Upi,
+}
+
+impl PaymentMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PaymentMethod::Cash => "CASH",
+            PaymentMethod::Card => "CARD",
+            PaymentMethod::Upi  => "UPI",
+        }
+    }
+}
+
+impl TryFrom<String> for PaymentMethod {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        match s.as_str() {
+            "CASH" => Ok(PaymentMethod::Cash),
+            "CARD" => Ok(PaymentMethod::Card),
+            "UPI"  => Ok(PaymentMethod::Upi),
+            other  => Err(format!("Unknown payment method: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderStatus {
     Open,
     SentToKitchen,
@@ -98,6 +128,16 @@ pub struct Order {
     pub subtotal_cents: i64,
     pub tax_cents:      i64,
     pub total_cents:    i64,
+    pub discount_cents: i64,
+    pub discount_reason: Option<String>,
+    pub payment_method: Option<PaymentMethod>,
+    pub tendered_cents: Option<i64>,
+    pub change_cents:   Option<i64>,
+    pub invoice_number: Option<String>,
+    pub refunded_cents: i64,
+    pub refunded_at:    Option<i64>,
+    pub refund_reason:  Option<String>,
+    pub parent_order_id: Option<String>,
     pub paid_at:        Option<i64>,
     pub created_at:     i64,
     pub updated_at:     i64,
@@ -164,4 +204,48 @@ pub struct UpdateOrderItemPayload {
 pub struct UpdateOrderNotesPayload {
     pub order_id: String,
     pub notes:    Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayOrderPayload {
+    pub order_id:       String,
+    pub payment_method: PaymentMethod,
+    pub tendered_cents: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscountOrderPayload {
+    pub order_id:       String,
+    pub discount_cents: i64,
+    pub reason:         Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitOrderPayload {
+    pub order_id:  String,
+    pub item_ids:  Vec<String>,
+    pub table_id:  Option<String>,
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefundOrderPayload {
+    pub order_id:     String,
+    pub amount_cents: Option<i64>,
+    pub reason:       String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRejection {
+    pub id:           i64,
+    pub entity:       String,
+    pub entity_id:    String,
+    pub reason:       String,
+    pub created_at:   i64,
+    pub dismissed_at: Option<i64>,
 }

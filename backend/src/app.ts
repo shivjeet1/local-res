@@ -10,6 +10,7 @@ import { orderRoutes }    from "./routes/orders.js";
 import { syncRoutes }     from "./routes/sync.js";
 import { adminRoutes }    from "./routes/admin.js";
 import { rpcRoutes }      from "./routes/rpc.js";
+import { shiftRoutes }    from "./routes/shifts.js";
 import { realtimeRoutes } from "./routes/realtime.js";
 import { getConfig, isOriginAllowed } from "./config.js";
 
@@ -50,6 +51,7 @@ export async function buildApp() {
   await app.register(syncRoutes,  { prefix: "/sync" });
   await app.register(adminRoutes, { prefix: "/admin" });
   await app.register(rpcRoutes,   { prefix: "/rpc" });
+  await app.register(shiftRoutes, { prefix: "/shifts" });
   await app.register(realtimeRoutes);
 
   // ── Global error handler ─────────────────────────────────────────────────

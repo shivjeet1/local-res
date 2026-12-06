@@ -45,6 +45,7 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 
   try {
     let data;
+    const p = (args?.payload ?? {}) as any;
     switch (command) {
       case "auth_user": 
         const res = await fetch(`${getApiBase()}/auth/login`, {
@@ -73,8 +74,50 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
         data = await apiFetch(`/menu/products/${args?.id}`, jwt!, { method: "DELETE" }); break;
       case "list_open_orders": 
         data = await apiFetch("/orders", jwt!); break;
+      case "list_recent_orders":
+        data = await apiFetch(`/orders/recent?limit=${Number(args?.limit ?? 50)}`, jwt!); break;
       case "get_order": 
         data = await apiFetch(`/orders/${args?.id}`, jwt!); break;
+      case "pay_order":
+        data = await apiFetch(`/orders/${p.orderId}/pay`, jwt!, {
+          method: "POST",
+          body: JSON.stringify({
+            paymentMethod: p.paymentMethod,
+            tenderedCents: p.tenderedCents ?? null,
+          }),
+        }); break;
+      case "discount_order":
+        data = await apiFetch(`/orders/${p.orderId}/discount`, jwt!, {
+          method: "PATCH",
+          body: JSON.stringify({
+            discountCents: p.discountCents,
+            reason:        p.reason ?? null,
+          }),
+        }); break;
+      case "split_order":
+        data = await apiFetch(`/orders/${p.orderId}/split`, jwt!, {
+          method: "POST",
+          body: JSON.stringify({
+            itemIds:  p.itemIds,
+            tableId:  p.tableId ?? null,
+            deviceId: p.deviceId,
+          }),
+        }); break;
+      case "refund_order":
+        data = await apiFetch(`/orders/${p.orderId}/refund`, jwt!, {
+          method: "POST",
+          body: JSON.stringify({
+            amountCents: p.amountCents,
+            reason:      p.reason,
+          }),
+        }); break;
+      case "list_sync_rejections":
+        data = []; break;
+      case "retry_sync_rejection":
+      case "dismiss_sync_rejection":
+        data = undefined; break;
+      case "print_receipt":
+        data = undefined; break;
       case "save_order_locally":
       case "add_order_item":
       case "update_order_item":
@@ -108,10 +151,14 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 import type {
-  UserRole, User, OrderStatus, OrderItem, Order, Product, Category, RestaurantTable
+  UserRole, User, OrderStatus, OrderItem, Order, Product, Category, RestaurantTable,
+  PaymentMethod,
 } from "@local-res/shared";
 
-export type { UserRole, User, OrderStatus, OrderItem, Order, Product, Category, RestaurantTable };
+export type {
+  UserRole, User, OrderStatus, OrderItem, Order, Product, Category, RestaurantTable,
+  PaymentMethod,
+};
 
 export interface Menu { categories: Category[]; products: Product[]; }
 
@@ -133,6 +180,40 @@ export interface SyncStatus {
 }
 
 export interface AuthResult { user: User; token: string | null; deviceId?: string; }
+
+export interface SyncRejection {
+  id:           number;
+  entity:       string;
+  entityId:     string;
+  reason:       string;
+  createdAt:    number;
+  dismissedAt:  number | null;
+}
+
+export interface PayOrderPayload {
+  orderId:       string;
+  paymentMethod: PaymentMethod;
+  tenderedCents?: number | null;
+}
+
+export interface DiscountOrderPayload {
+  orderId:       string;
+  discountCents: number;
+  reason?:       string | null;
+}
+
+export interface SplitOrderPayload {
+  orderId:  string;
+  itemIds:  string[];
+  tableId?: string | null;
+  deviceId?: string;
+}
+
+export interface RefundOrderPayload {
+  orderId:      string;
+  amountCents?: number;
+  reason:       string;
+}
 
 // ── ApiResponse envelope ──────────────────────────────────────────────────────
 
@@ -170,6 +251,8 @@ export const deleteProduct  = (id: string) => cmd<void>("delete_product", { id }
 
 export const listOpenOrders = (restaurantId: string) =>
   cmd<Order[]>("list_open_orders", { restaurantId });
+export const listRecentOrders = (limit = 50) =>
+  cmd<Order[]>("list_recent_orders", { limit });
 export const getOrder       = (id: string) => cmd<Order>("get_order", { id });
 export const saveOrderLocally = (
   restaurantId: string, userId: string, deviceId: string,
@@ -192,6 +275,60 @@ export const updateOrderStatus = (orderId: string, status: OrderStatus) =>
 export const toggleOrderGst = (orderId: string, applyGst: boolean) =>
   cmd<Order>("toggle_order_gst", { payload: { orderId, applyGst } });
 export const voidOrder      = (orderId: string) => cmd<void>("void_order", { orderId });
+
+export type PrinterTarget =
+  | { type: "usb"; path: string }
+  | { type: "network"; host: string; port: number }
+  | { type: "pdf"; outputPath: string };
+
+/**
+ * Send a receipt to the configured thermal printer. The target lives in
+ * localStorage (`pos_printer`) so a terminal can be pointed at its own device
+ * without a rebuild. Without configuration we emit a text file so an operator
+ * can still retrieve the bill.
+ */
+export const printReceipt = (
+  order: Order,
+  opts?: { restaurantName?: string; printer?: PrinterTarget },
+) => {
+  let printer = opts?.printer;
+  if (!printer) {
+    try {
+      const raw = localStorage.getItem("pos_printer");
+      printer = raw ? JSON.parse(raw) : undefined;
+    } catch {
+      printer = undefined;
+    }
+  }
+  if (!printer) {
+    printer = { type: "pdf", outputPath: `local-res-receipt-${order.id.slice(-8)}.txt` };
+  }
+  const user = usePosStore.getState().user;
+  const payload = {
+    order,
+    restaurantName: opts?.restaurantName ?? "LOCAL RES",
+    restaurantAddr: null,
+    cashierName:    user?.name ?? "CASHIER",
+    printerTarget:  printer,
+  };
+  return cmd<void>("print_receipt", { payload });
+};
+export const payOrder       = (payload: PayOrderPayload) =>
+  cmd<Order>("pay_order", { payload });
+export const discountOrder  = (payload: DiscountOrderPayload) =>
+  cmd<Order>("discount_order", { payload });
+export const splitOrder     = (payload: SplitOrderPayload) =>
+  cmd<Order>("split_order", { payload });
+export const refundOrder    = (payload: RefundOrderPayload) =>
+  cmd<Order>("refund_order", { payload });
+
+export const listSyncRejections = (includeDismissed = false) =>
+  cmd<SyncRejection[]>("list_sync_rejections", { includeDismissed });
+export const retrySyncRejection = (rejectionId: number) =>
+  cmd<void>("retry_sync_rejection", { rejectionId });
+export const dismissSyncRejection = (rejectionId: number) =>
+  cmd<void>("dismiss_sync_rejection", { rejectionId });
+
 export const triggerSync    = () => cmd<SyncResult>("trigger_sync", {});
 export const getSyncStatus  = () => cmd<SyncStatus>("get_sync_status");
 
@@ -206,6 +343,41 @@ export interface DailyReport {
   subtotalCents: number;
   taxCents:      number;
   totalCents:    number;
+  discountCents?: number;
+  refundedCents?: number;
+  netCents?:      number;
+  byMethod?: { method: string; orderCount: number; totalCents: number; refundedCents: number }[];
+}
+
+export interface ShiftSummary {
+  periodStart:   number;
+  periodEnd:     number;
+  orderCount:    number;
+  grossCents:    number;
+  taxCents:      number;
+  discountCents: number;
+  refundedCents: number;
+  netCents:      number;
+  byMethod: Record<string, { count: number; totalCents: number; refundedCents: number }>;
+}
+
+export interface Shift {
+  id:                string;
+  restaurantId:      string;
+  openedByUserId:    string;
+  openedAt:          string;
+  openingFloatCents: number;
+  closedByUserId:    string | null;
+  closedAt:          string | null;
+  countedCents:      number | null;
+  notes:             string | null;
+}
+
+export interface ShiftReport {
+  shift:             Shift;
+  summary:           ShiftSummary;
+  expectedCashCents: number;
+  varianceCents:     number | null;
 }
 
 export interface AdminUser {
@@ -299,6 +471,33 @@ export const listAdminUsers = (jwt: string): Promise<AdminUser[]> =>
 
 export const deleteAdminUser = (jwt: string, userId: string): Promise<void> =>
   apiFetch<void>(`/admin/users/${userId}`, jwt, { method: "DELETE" });
+
+// ── Admin / shift HTTP API ────────────────────────────────────────────────────
+
+export const updateProduct = (jwt: string, id: string, payload: Partial<CreateProductPayload> & { isAvailable?: boolean }): Promise<void> =>
+  apiFetch<void>(`/menu/products/${id}`, jwt, { method: "PATCH", body: JSON.stringify(payload) });
+
+export const createCategory = (jwt: string, payload: { name: string; sortOrder?: number }): Promise<Category> =>
+  apiFetch<Category>("/menu/categories", jwt, { method: "POST", body: JSON.stringify(payload) });
+
+export const fetchCurrentShift = (jwt: string): Promise<(Shift & { summary: ShiftSummary }) | null> =>
+  apiFetch<(Shift & { summary: ShiftSummary }) | null>("/shifts/current", jwt);
+
+export const listShifts = (jwt: string): Promise<Shift[]> =>
+  apiFetch<Shift[]>("/shifts", jwt);
+
+export const openShift = (jwt: string, openingFloatCents: number): Promise<Shift> =>
+  apiFetch<Shift>("/shifts/open", jwt, {
+    method: "POST", body: JSON.stringify({ openingFloatCents }),
+  });
+
+export const closeShift = (jwt: string, id: string, countedCents: number | null, notes?: string): Promise<ShiftReport> =>
+  apiFetch<ShiftReport>(`/shifts/${id}/close`, jwt, {
+    method: "POST", body: JSON.stringify({ countedCents, notes: notes ?? null }),
+  });
+
+export const fetchShiftReport = (jwt: string, id: string): Promise<ShiftReport> =>
+  apiFetch<ShiftReport>(`/shifts/${id}/z-report`, jwt);
 
 // ── Dev mock ──────────────────────────────────────────────────────────────────
 //
@@ -560,6 +759,14 @@ function devMock<T>(command: string, args: any): Promise<T> {
         MOCK_STATE.orders.filter(o => !["COMPLETED","VOIDED"].includes(o.status) && !o.deletedAt)
       ));
 
+    case "list_recent_orders":
+      return r(ok(
+        [...MOCK_STATE.orders]
+          .filter(o => ["COMPLETED","VOIDED"].includes(o.status) && !o.deletedAt)
+          .sort((a, b) => (b.paidAt ?? b.updatedAt) - (a.paidAt ?? a.updatedAt))
+          .slice(0, Number(args?.limit ?? 50))
+      ));
+
     case "get_order": {
       const o = MOCK_STATE.orders.find(o => o.id === args?.id);
       return o ? r(ok(o)) : r(err("Order not found"));
@@ -569,10 +776,14 @@ function devMock<T>(command: string, args: any): Promise<T> {
       const userId = MOCK_STATE.session?.id ?? "mock_user_admin";
       const order: Order = {
         id: makeId(), restaurantId: MOCK_RID,
-        tableId:  args?.payload?.tableId ?? null,
+        tableId:  (args?.payload as any)?.tableId ?? null,
         userId, deviceId: MOCK_DID,
         status: "OPEN", notes: args?.payload?.notes ?? null, applyGst: true,
         subtotalCents: 0, taxCents: 0, totalCents: 0,
+        discountCents: 0, discountReason: null, paymentMethod: null,
+        tenderedCents: null, changeCents: null, invoiceNumber: null,
+        refundedCents: 0, refundedAt: null, refundReason: null,
+        parentOrderId: null,
         paidAt: null, createdAt: ts(), updatedAt: ts(),
         deletedAt: null, syncedAt: null, items: [],
       };
@@ -683,6 +894,108 @@ function devMock<T>(command: string, args: any): Promise<T> {
       return r(ok(undefined));
     }
 
+    case "pay_order": {
+      const { orderId, paymentMethod, tenderedCents } = args?.payload ?? {};
+      const result = mutate(s => {
+        const order = s.orders.find(o => o.id === orderId);
+        if (!order) return { ok: false, error: "Order not found" } as const;
+        if (order.status === "COMPLETED") return { ok: false, error: "Order is already paid" } as const;
+        recalcTotals(order, s.products);
+        const tendered = tenderedCents ?? order.totalCents;
+        if (paymentMethod === "CASH" && tendered < order.totalCents) {
+          return { ok: false, error: "Tendered cash is less than the total" } as const;
+        }
+        order.status         = "COMPLETED";
+        order.paymentMethod  = paymentMethod;
+        order.tenderedCents  = tendered;
+        order.changeCents    = paymentMethod === "CASH" ? tendered - order.totalCents : 0;
+        order.invoiceNumber  = `INV-${String(s.orders.length + 1).padStart(6, "0")}`;
+        order.paidAt         = ts();
+        order.updatedAt      = ts();
+        return { ok: true, order: { ...order, items: [...order.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "discount_order": {
+      const { orderId, discountCents, reason } = args?.payload ?? {};
+      const result = mutate(s => {
+        const order = s.orders.find(o => o.id === orderId);
+        if (!order) return { ok: false, error: "Order not found" } as const;
+        if (order.status !== "OPEN") return { ok: false, error: "Only OPEN orders can be discounted" } as const;
+        order.discountCents  = Math.max(0, discountCents);
+        order.discountReason = reason ?? null;
+        order.updatedAt      = ts();
+        recalcTotals(order, s.products);
+        return { ok: true, order: { ...order, items: [...order.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "split_order": {
+      const { orderId, itemIds, tableId } = args?.payload ?? {};
+      const result = mutate(s => {
+        const source = s.orders.find(o => o.id === orderId);
+        if (!source) return { ok: false, error: "Order not found" } as const;
+        if (source.status !== "OPEN") return { ok: false, error: "Only OPEN orders can be split" } as const;
+        const moving = source.items.filter(i => itemIds.includes(i.id) && !i.deletedAt);
+        if (moving.length === 0) return { ok: false, error: "Select at least one item" } as const;
+        if (moving.length >= source.items.filter(i => !i.deletedAt).length) {
+          return { ok: false, error: "Leave at least one item on the original bill" } as const;
+        }
+        const newOrder: Order = {
+          ...source,
+          id: makeId(),
+          tableId: tableId === undefined ? source.tableId : tableId,
+          status: "OPEN",
+          notes: `Split from #${source.id.slice(-6).toUpperCase()}`,
+          discountCents: 0, discountReason: null,
+          paymentMethod: null, tenderedCents: null, changeCents: null,
+          invoiceNumber: null, refundedCents: 0, refundedAt: null,
+          refundReason: null, parentOrderId: source.id, paidAt: null,
+          createdAt: ts(), updatedAt: ts(), items: [],
+        };
+        for (const item of moving) {
+          item.orderId = newOrder.id;
+          item.updatedAt = ts();
+          newOrder.items.push(item);
+        }
+        source.items = source.items.filter(i => !moving.some(m => m.id === i.id));
+        recalcTotals(source, s.products);
+        recalcTotals(newOrder, s.products);
+        s.orders.push(newOrder);
+        return { ok: true, order: { ...newOrder, items: [...newOrder.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "refund_order": {
+      const { orderId, amountCents, reason } = args?.payload ?? {};
+      const result = mutate(s => {
+        const order = s.orders.find(o => o.id === orderId);
+        if (!order) return { ok: false, error: "Order not found" } as const;
+        if (order.status !== "COMPLETED") return { ok: false, error: "Only paid orders can be refunded" } as const;
+        const remaining = order.totalCents - order.refundedCents;
+        const amount = amountCents ?? remaining;
+        if (remaining <= 0) return { ok: false, error: "Order is already fully refunded" } as const;
+        if (amount <= 0 || amount > remaining) return { ok: false, error: "Invalid refund amount" } as const;
+        order.refundedCents += amount;
+        order.refundedAt = ts();
+        order.refundReason = reason;
+        order.updatedAt = ts();
+        return { ok: true, order: { ...order, items: [...order.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "list_sync_rejections":
+      return r(ok([]));
+    case "retry_sync_rejection":
+    case "dismiss_sync_rejection":
+      return r(ok(undefined));
+    case "print_receipt":
+      return r(ok(undefined));
+
     case "trigger_sync":
       return r(ok({ pushed: 0, pulled: 0 }));
 
@@ -699,11 +1012,16 @@ function devMock<T>(command: string, args: any): Promise<T> {
 
 function recalcTotals(order: Order, products: Product[]) {
   const active = order.items.filter(i => !i.deletedAt);
-  order.subtotalCents = active.reduce((s, i) => s + i.unitPriceCents * i.quantity, 0);
-  order.taxCents = !order.applyGst ? 0 : active.reduce((s, i) => {
+  const subtotal = active.reduce((s, i) => s + i.unitPriceCents * i.quantity, 0);
+  const discount = Math.max(0, Math.min(order.discountCents ?? 0, subtotal));
+  const grossTax = !order.applyGst ? 0 : active.reduce((s, i) => {
     const p = products.find(p => p.id === i.productId);
     const rate = i.taxRatePct ?? p?.taxRatePct ?? 0;
     return s + Math.floor(i.unitPriceCents * i.quantity * rate / 100);
   }, 0);
-  order.totalCents = order.subtotalCents + order.taxCents;
+  const tax = subtotal > 0 ? Math.floor(grossTax * (subtotal - discount) / subtotal) : 0;
+  order.subtotalCents = subtotal;
+  order.discountCents = discount;
+  order.taxCents = tax;
+  order.totalCents = subtotal - discount + tax;
 }

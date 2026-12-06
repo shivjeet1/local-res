@@ -77,13 +77,13 @@ gaps. Do not add features on top of a broken sync protocol.
 - [x] Kitchen display only shows confirmed kitchen work (no un-sent orders).
 - [x] Kitchen role can move `SENT_TO_KITCHEN` to `READY`.
 - [x] PWA manifest icon and service worker for the browser build.
-- [ ] Payment method, tendered amount, change, invoice numbering, shift close/Z-report.
-- [ ] Split bills, discounts, refunds/credit notes, reprint flow.
-- [ ] Menu edit UI, category management, 86/availability toggle.
-- [ ] Offline outbox with per-row error/dead-letter state.
-- [ ] Stronghold-backed token storage (currently an app-data file with 0600 perms).
-- [ ] WebSocket ticket instead of JWT query parameter.
-- [ ] Full POS E2E suite across two devices and clock skew.
+- [x] Payment method, tendered amount, change, invoice numbering, shift close/Z-report.
+- [x] Split bills, discounts, refunds/credit notes, reprint flow.
+- [x] Menu edit UI, category management, 86/availability toggle.
+- [x] Offline outbox with per-row error/dead-letter state.
+- [x] Stronghold-backed token storage (Argon2-derived vault key, legacy file migrated).
+- [x] WebSocket ticket instead of JWT query parameter.
+- [x] Full POS E2E suite across two devices and clock skew.
 
 ## Test matrix (must pass before real money)
 
@@ -132,6 +132,41 @@ Postgres 15 integration smoke test (fresh database, migrations + seed):
   rejected; a newly created order may push its lines and SEND in one batch.
 - Deleted users are rejected on the next request (401), not after token expiry.
 
-Remaining production hardening (tracked in Phase 3 above): dead-letter UI for
-sync rejections, Stronghold token storage, WebSocket tickets, and the full
-two-device E2E matrix.
+## Verification log (2026-12-13)
+
+Phase 3 automated checks:
+
+- `npm run typecheck` — shared, backend, and UI workspaces pass.
+- `npm test` — backend domain, timezone, CSV, and sync-contract tests: 15/15.
+- `E2E_DATABASE_URL=... npm run test:e2e --workspace=backend` — two-device
+  Postgres E2E: 1/1. Covers canonical pull by a second terminal, +5 min / -1 min
+  clock skew (stale write loses, future timestamps clamp), server-assigned
+  invoice `INV-000001`/`INV-000002` reaching both devices, independent order
+  creation without duplicates, and split-item reconciliation across two bills.
+- `cargo test --manifest-path tauri/src-tauri/Cargo.toml --locked` — migration,
+  FK, snapshot, pull-does-not-clobber-dirty-rows, and payment/discount/split/
+  refund tests: 4/4.
+- `cargo check` — no warnings; Stronghold-backed `auth_state` compiles.
+- `npm run build` — shared package, backend, and Next.js static export pass.
+
+Phase 3 behavior verified manually and in the E2E:
+
+- Payment is server-authoritative: method, tendered, change, `paidAt`, and a
+  monotonic invoice number are assigned by the cloud; offline receipts carry a
+  provisional number that is replaced on sync.
+- A completion push from a `READY` bill now writes the operator's tendered
+  amount (previously frozen-field preservation dropped it and forced exact
+  tender).
+- Discounts reduce the subtotal before tax and scale tax proportionally; the
+  UI previews the result but the server remains canonical.
+- Splits create a child `OPEN` bill, move selected lines, and recalculate both.
+- Refunds are admin-only, reason-required, partial or full, and audit-logged.
+- The dead-letter page lists rejected rows with retry/dismiss; rejected rows
+  stop retrying until an operator acts.
+- WS auth exchanges the session JWT for a 60s, audience-restricted ticket; the
+  JWT never appears in the WebSocket URL.
+- Stronghold stores the desktop session; the legacy `session.json` is migrated
+  once and deleted.
+
+Remaining production hardening: none tracked in Phase 3. Continue with the
+Test matrix above in staging before enabling real money.

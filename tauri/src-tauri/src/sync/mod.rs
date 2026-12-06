@@ -139,6 +139,26 @@ pub struct WireOrder {
     #[serde(default)]
     pub total_cents:    i64,
     #[serde(default)]
+    pub discount_cents: i64,
+    #[serde(default)]
+    pub discount_reason: Option<String>,
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub tendered_cents: Option<i64>,
+    #[serde(default)]
+    pub change_cents:   Option<i64>,
+    #[serde(default)]
+    pub invoice_number: Option<String>,
+    #[serde(default)]
+    pub refunded_cents: i64,
+    #[serde(default)]
+    pub refunded_at:    Option<i64>,
+    #[serde(default)]
+    pub refund_reason:  Option<String>,
+    #[serde(default)]
+    pub parent_order_id: Option<String>,
+    #[serde(default)]
     pub paid_at:        Option<i64>,
     #[serde(default)]
     pub created_at:     i64,
@@ -474,6 +494,14 @@ pub async fn push_dirty(
         mark_synced(&tx, "order_items", &synced_items, server_ts)?;
         mark_synced(&tx, "products", &synced_products, server_ts)?;
 
+        // Keep a durable dead-letter record so the UI can show exactly what
+        // the server refused, and let an operator retry or dismiss it.
+        for r in &data.rejected {
+            crate::db::sync_issues::record(
+                &tx, &restaurant_id, &r.entity, &r.id, &r.reason,
+            )?;
+        }
+
         // Canonical rows returned on conflict are authoritative: force-apply
         // them even when their updatedAt is not newer than the local row.
         let now = now_ms();
@@ -708,7 +736,12 @@ pub async fn trigger_sync(
     if auth.jwt_needs_refresh(24 * 60 * 60 * 1000) {
         if let Some((_, _, jwt)) = auth.cloud_credentials() {
             if let Some(token) = refresh_cloud_jwt(&config.cloud_base, &jwt).await {
-                auth.update_jwt(token, now_ms(), &config.session_path());
+                auth.update_jwt(
+                    token,
+                    now_ms(),
+                    &config.vault_path(),
+                    &config.vault_key_material(),
+                );
             }
         }
     }
@@ -768,8 +801,11 @@ pub async fn sync_once(
 fn fetch_dirty_orders(conn: &Connection, restaurant_id: &str, limit: usize) -> Result<Vec<WireOrder>, String> {
     let mut stmt = conn.prepare(
         "SELECT id, restaurant_id, table_id, user_id, device_id, status, notes,
-                apply_gst, subtotal_cents, tax_cents, total_cents, paid_at,
-                created_at, updated_at, deleted_at
+                apply_gst, subtotal_cents, tax_cents, total_cents,
+                discount_cents, discount_reason, payment_method, tendered_cents,
+                change_cents, invoice_number, refunded_cents, refunded_at,
+                refund_reason, parent_order_id,
+                paid_at, created_at, updated_at, deleted_at
          FROM orders
          WHERE restaurant_id = ?1 AND _synced = 0
          ORDER BY updated_at ASC LIMIT ?2",
@@ -789,10 +825,20 @@ fn fetch_dirty_orders(conn: &Connection, restaurant_id: &str, limit: usize) -> R
             subtotal_cents: r.get(8)?,
             tax_cents:      r.get(9)?,
             total_cents:    r.get(10)?,
-            paid_at:        r.get(11)?,
-            created_at:     r.get(12)?,
-            updated_at:     r.get(13)?,
-            deleted_at:     r.get(14)?,
+            discount_cents: r.get(11)?,
+            discount_reason: r.get(12)?,
+            payment_method: r.get(13)?,
+            tendered_cents: r.get(14)?,
+            change_cents:   r.get(15)?,
+            invoice_number: r.get(16)?,
+            refunded_cents: r.get(17)?,
+            refunded_at:    r.get(18)?,
+            refund_reason:  r.get(19)?,
+            parent_order_id: r.get(20)?,
+            paid_at:        r.get(21)?,
+            created_at:     r.get(22)?,
+            updated_at:     r.get(23)?,
+            deleted_at:     r.get(24)?,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -1008,9 +1054,13 @@ fn apply_orders(conn: &Connection, rows: &[WireOrder], rid: &str, _now: i64) -> 
         conn.execute(
             "INSERT INTO orders
                 (id, restaurant_id, table_id, user_id, device_id, status, notes,
-                 apply_gst, subtotal_cents, tax_cents, total_cents, paid_at,
-                 created_at, updated_at, deleted_at, _synced)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1)
+                 apply_gst, subtotal_cents, tax_cents, total_cents,
+                 discount_cents, discount_reason, payment_method, tendered_cents,
+                 change_cents, invoice_number, refunded_cents, refunded_at,
+                 refund_reason, parent_order_id,
+                 paid_at, created_at, updated_at, deleted_at, _synced)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                     ?17,?18,?19,?20,?21,?22,?23,?24,?25,1)
              ON CONFLICT(id) DO UPDATE SET
                 restaurant_id  = excluded.restaurant_id,
                 table_id       = excluded.table_id,
@@ -1022,6 +1072,16 @@ fn apply_orders(conn: &Connection, rows: &[WireOrder], rid: &str, _now: i64) -> 
                 subtotal_cents = excluded.subtotal_cents,
                 tax_cents      = excluded.tax_cents,
                 total_cents    = excluded.total_cents,
+                discount_cents = excluded.discount_cents,
+                discount_reason = excluded.discount_reason,
+                payment_method = excluded.payment_method,
+                tendered_cents = excluded.tendered_cents,
+                change_cents   = excluded.change_cents,
+                invoice_number = excluded.invoice_number,
+                refunded_cents = excluded.refunded_cents,
+                refunded_at    = excluded.refunded_at,
+                refund_reason  = excluded.refund_reason,
+                parent_order_id = excluded.parent_order_id,
                 paid_at        = excluded.paid_at,
                 created_at     = excluded.created_at,
                 updated_at     = excluded.updated_at,
@@ -1032,7 +1092,11 @@ fn apply_orders(conn: &Connection, rows: &[WireOrder], rid: &str, _now: i64) -> 
                 row.id, rid, row.table_id, row.user_id,
                 if row.device_id.is_empty() { "unknown" } else { &row.device_id },
                 status, row.notes, row.apply_gst as i64,
-                row.subtotal_cents, row.tax_cents, row.total_cents, row.paid_at,
+                row.subtotal_cents, row.tax_cents, row.total_cents,
+                row.discount_cents, row.discount_reason, row.payment_method,
+                row.tendered_cents, row.change_cents, row.invoice_number,
+                row.refunded_cents, row.refunded_at, row.refund_reason,
+                row.parent_order_id, row.paid_at,
                 or_now(row.created_at), or_now(row.updated_at), row.deleted_at
             ],
         ).map_err(|e| format!("Apply order {}: {e}", row.id))?;
@@ -1144,6 +1208,10 @@ mod tests {
             device_id: "d1".into(), status: "SENT_TO_KITCHEN".into(),
             notes: Some(notes.into()), apply_gst: true,
             subtotal_cents: 100, tax_cents: 5, total_cents: 105,
+            discount_cents: 0, discount_reason: None, payment_method: None,
+            tendered_cents: None, change_cents: None, invoice_number: None,
+            refunded_cents: 0, refunded_at: None, refund_reason: None,
+            parent_order_id: None,
             paid_at: None, created_at: 1, updated_at, deleted_at: None,
         }
     }

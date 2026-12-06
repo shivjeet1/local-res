@@ -6,10 +6,10 @@
 // 30s for the next poll" into "near-instant" for a kitchen display.
 //
 // Browsers cannot set custom headers on the WebSocket handshake request, so
-// auth travels as a query param (?token=<jwt>) rather than an Authorization
-// header. This is the standard workaround for browser-compatible WS auth —
-// the JWT is still verified with the same verifyToken() used everywhere
-// else, just read from a different place.
+// auth travels as a short-lived ticket query param (?ticket=<60s ticket>)
+// issued by POST /auth/ws-ticket. The session JWT itself is never placed in a
+// URL. The ticket is audience-restricted so it cannot be replayed against the
+// REST API.
 //
 // @fastify/websocket v8 (the version compatible with Fastify v4) hands the
 // handler a `SocketStream` (a Duplex wrapper), not the raw `ws` instance —
@@ -17,26 +17,26 @@
 
 import { FastifyInstance } from "fastify";
 import type { SocketStream } from "@fastify/websocket";
-import { verifyToken } from "../auth/auth.service.js";
+import { verifyWsTicket } from "../auth/auth.service.js";
 import { registerClient } from "../realtime.js";
 
 export async function realtimeRoutes(app: FastifyInstance) {
   app.get("/realtime", { websocket: true }, (connection: SocketStream, req) => {
     const socket = connection.socket;
     const query    = req.query as Record<string, string>;
-    const token    = query.token;
+    const ticket   = query.ticket;
     const deviceId = query.deviceId ?? "unknown-device";
 
-    if (!token) {
-      socket.close(4001, "Missing token");
+    if (!ticket) {
+      socket.close(4001, "Missing ticket");
       return;
     }
 
     let restaurantId: string;
     try {
-      restaurantId = verifyToken(token).restaurantId;
+      restaurantId = verifyWsTicket(ticket).restaurantId;
     } catch {
-      socket.close(4001, "Invalid token");
+      socket.close(4001, "Invalid ticket");
       return;
     }
 

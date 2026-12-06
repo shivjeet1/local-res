@@ -38,10 +38,16 @@ fn main() {
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             app.manage(pool.clone());
 
-            // ── Auth state (restored from disk when possible) ────────────
+            // ── Auth state (restored from the encrypted vault) ───────────
             let auth = AuthState::default();
-            if let Some(session) = AuthState::load(&config.session_path()) {
+            let key_material = config.vault_key_material();
+            if let Some(session) = AuthState::load(&config.vault_path(), &key_material) {
                 auth.set(session);
+            } else if let Some(legacy) = AuthState::load_legacy(&config.legacy_session_path()) {
+                // Migrate the plaintext session exactly once, then delete it.
+                auth.set(legacy);
+                auth.save(&config.vault_path(), &key_material);
+                AuthState::clear_persisted(&config.legacy_session_path());
             }
             app.manage(auth);
 
@@ -96,7 +102,8 @@ fn main() {
                                 Some(token) => auth_state.update_jwt(
                                     token,
                                     crate::db::now_ms(),
-                                    &config_tick.session_path(),
+                                    &config_tick.vault_path(),
+                                    &config_tick.vault_key_material(),
                                 ),
                                 None => eprintln!("[sync] token refresh failed; will retry"),
                             }
@@ -149,6 +156,7 @@ fn main() {
             commands::products::delete_product,
             commands::tables::fetch_tables,
             commands::orders::list_open_orders,
+            commands::orders::list_recent_orders,
             commands::orders::get_order,
             commands::orders::save_order_locally,
             commands::orders::add_order_item,
@@ -157,7 +165,14 @@ fn main() {
             commands::orders::update_order_status,
             commands::orders::toggle_order_gst,
             commands::orders::update_order_notes,
+            commands::orders::pay_order,
+            commands::orders::discount_order,
+            commands::orders::split_order,
+            commands::orders::refund_order,
             commands::orders::void_order,
+            commands::sync_issues::list_sync_rejections,
+            commands::sync_issues::retry_sync_rejection,
+            commands::sync_issues::dismiss_sync_rejection,
             sync::trigger_sync,
             sync_state::get_sync_status,
             commands::printer::print_receipt,
