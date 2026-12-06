@@ -17,7 +17,6 @@ import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-
 import { CSS } from "@dnd-kit/utilities";
 
 const COLUMNS: { status: OrderStatus; label: string; textClass: string; bgClass: string; borderClass: string }[] = [
-  { status: "OPEN",            label: "NEW",       textClass: "text-red-500",     bgClass: "bg-red-500",     borderClass: "border-red-500" },
   { status: "SENT_TO_KITCHEN", label: "PREPARING", textClass: "text-amber-500",   bgClass: "bg-amber-500",   borderClass: "border-amber-500" },
   { status: "READY",           label: "READY",     textClass: "text-emerald-500", bgClass: "bg-emerald-500", borderClass: "border-emerald-500" },
 ];
@@ -87,11 +86,11 @@ function KitchenCard({
     ageTextClass = "text-amber-400";
   }
 
-  // Next action logic
+  // Next action logic. Kitchen users can only move SENT_TO_KITCHEN -> READY;
+  // sending an OPEN order to the kitchen is a staff/admin action performed at
+  // the POS, so unsent carts never appear on the kitchen display.
   let nextAction: { label: string; status: OrderStatus; bg: string } | null = null;
-  if (order.status === "OPEN") {
-    nextAction = { label: "START PREPARING", status: "SENT_TO_KITCHEN", bg: "bg-amber-600 hover:bg-amber-500" };
-  } else if (order.status === "SENT_TO_KITCHEN") {
+  if (order.status === "SENT_TO_KITCHEN") {
     nextAction = { label: "MARK READY", status: "READY", bg: "bg-emerald-600 hover:bg-emerald-500" };
   }
 
@@ -124,7 +123,7 @@ function KitchenCard({
             </span>
             <div className="flex-1 min-w-0">
               <div className="text-xl font-medium text-foreground leading-tight">
-                {productMap.get(item.productId) ?? item.productId.slice(-8)}
+                {item.productName || productMap.get(item.productId) || item.productId.slice(-8)}
               </div>
               {item.notes && (
                 <div className="font-mono text-base mt-2 text-amber-500 bg-amber-500/10 px-3 py-1.5 rounded-lg inline-block border border-amber-500/20">
@@ -232,7 +231,11 @@ export default function KitchenPage() {
     }
 
     if (newStatus && newStatus !== activeOrder.status) {
-      updateStatus.mutate({ orderId: activeOrder.id, status: newStatus });
+      // The kitchen board only supports its one legal transition. Other role
+      // and state checks are enforced again by the backend/local terminal.
+      if (activeOrder.status === "SENT_TO_KITCHEN" && newStatus === "READY") {
+        updateStatus.mutate({ orderId: activeOrder.id, status: newStatus });
+      }
     }
   };
 

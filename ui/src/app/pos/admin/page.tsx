@@ -1,11 +1,9 @@
 "use client";
 import { useDashboardReport } from "@/lib/queries";
+import { getApiBase, centsToDisplay } from "@/lib/ipc";
+import { toast } from "@/lib/toast";
 import { usePosStore } from "@/lib/store";
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
-
-function centsToDisplay(cents: number) {
-  return "$" + (cents / 100).toFixed(2);
-}
 
 export default function AdminDashboardPage() {
   const { data: report, isLoading } = useDashboardReport();
@@ -28,16 +26,19 @@ export default function AdminDashboardPage() {
   }
 
   const { today, trend, topItems } = report;
+  const currency = report.currency || "₹";
 
-  const handleExport = () => {
-    // We can open the export URL directly, relying on the fact it's an API route.
-    // However, it requires the JWT in the headers. Browsers won't send the JWT via simple window.open.
-    // So we fetch it and download it via a Blob.
-    fetch("http://localhost:4000/admin/reports/export", {
-      headers: { Authorization: `Bearer ${jwt}` }
-    })
-    .then(res => res.blob())
-    .then(blob => {
+  const handleExport = async () => {
+    if (!jwt) { toast.error("Sign in again to export"); return; }
+    try {
+      const res = await fetch(`${getApiBase()}/admin/reports/export`, {
+        headers: { Authorization: `Bearer ${jwt}` },
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `Export failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -46,8 +47,9 @@ export default function AdminDashboardPage() {
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-    })
-    .catch(console.error);
+    } catch (err: any) {
+      toast.error(err?.message || "Export failed");
+    }
   };
 
   // Format trend data for chart
@@ -82,7 +84,7 @@ export default function AdminDashboardPage() {
             <svg className="w-16 h-16" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
           </div>
           <span className="font-mono text-[10px] tracking-widest text-muted font-bold">REVENUE</span>
-          <span className="text-4xl font-extrabold text-emerald-500">{centsToDisplay(today.revenue)}</span>
+          <span className="text-4xl font-extrabold text-emerald-500">{centsToDisplay(today.revenue, currency)}</span>
         </div>
 
         <div className="p-6 rounded-2xl bg-surface-1 border border-border shadow-sm flex flex-col gap-2 relative overflow-hidden group">
@@ -98,7 +100,7 @@ export default function AdminDashboardPage() {
             <svg className="w-16 h-16" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" /></svg>
           </div>
           <span className="font-mono text-[10px] tracking-widest text-muted font-bold">AVG ORDER VALUE</span>
-          <span className="text-4xl font-extrabold text-foreground">{centsToDisplay(today.averageOrderValue)}</span>
+          <span className="text-4xl font-extrabold text-foreground">{centsToDisplay(today.averageOrderValue, currency)}</span>
         </div>
 
         <div className="p-6 rounded-2xl bg-surface-1 border border-border shadow-sm flex flex-col gap-2 relative overflow-hidden group">
@@ -128,11 +130,11 @@ export default function AdminDashboardPage() {
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" opacity={0.5} />
                 <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: 'var(--muted)' }} dy={10} />
-                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: 'var(--muted)' }} tickFormatter={(value) => `$${value}`} />
+                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: 'var(--muted)' }} tickFormatter={(value) => centsToDisplay(Number(value) * 100, currency)} />
                 <Tooltip 
                   contentStyle={{ backgroundColor: 'var(--surface-2)', borderColor: 'var(--border)', borderRadius: '12px', fontSize: '14px', fontWeight: 'bold' }}
                   itemStyle={{ color: 'var(--foreground)' }}
-                  formatter={(value: any) => [`$${Number(value).toFixed(2)}`, 'Revenue']}
+                  formatter={(value: any) => [centsToDisplay(Number(value) * 100, currency), 'Revenue']}
                 />
                 <Area type="monotone" dataKey="revenue" stroke="var(--accent)" strokeWidth={3} fillOpacity={1} fill="url(#colorRevenue)" />
               </AreaChart>
@@ -156,7 +158,7 @@ export default function AdminDashboardPage() {
                   </div>
                 </div>
                 <div className="font-mono text-sm font-bold text-emerald-500">
-                  {centsToDisplay(item.revenue)}
+                  {centsToDisplay(item.revenue, currency)}
                 </div>
               </div>
             )) : (

@@ -2,8 +2,11 @@
 // Thermal receipt printer via ESC/POS. USB / Network TCP / PDF fallback.
 
 use serde::Deserialize;
+use tauri::State;
+use crate::auth_state::AuthState;
 use crate::error::ApiResponse;
 use crate::models::order::Order;
+use crate::models::user::UserRole;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +29,18 @@ pub enum PrinterTarget {
 type Res<T> = Result<ApiResponse<T>, String>;
 
 #[tauri::command]
-pub async fn print_receipt(payload: PrintReceiptPayload) -> Res<()> {
+pub async fn print_receipt(
+    payload: PrintReceiptPayload,
+    auth: State<'_, AuthState>,
+) -> Res<()> {
+    let session = auth.get().ok_or_else(|| "Not logged in".to_string())?;
+    if !matches!(session.user.role, UserRole::Admin | UserRole::Staff) {
+        return Ok(ApiResponse::err("Kitchen users cannot print receipts"));
+    }
+    if payload.order.restaurant_id != session.restaurant_id {
+        return Ok(ApiResponse::err("Order does not belong to this restaurant"));
+    }
+
     let data = build_escpos(&payload);
     match &payload.printer_target {
         PrinterTarget::Usb { path }           => write_to_usb(path, &data).await?,
@@ -63,7 +77,8 @@ fn build_escpos(p: &PrintReceiptPayload) -> Vec<u8> {
     b.divider(32);
     for item in &order.items {
         let line_total = item.unit_price_cents * item.quantity as i64;
-        b.text(&format!("{:<20} {:>11}", truncate(&item.product_id, 20), cents_str(line_total)));
+        let name = if item.product_name.is_empty() { &item.product_id } else { &item.product_name };
+        b.text(&format!("{:<20} {:>11}", truncate(name, 20), cents_str(line_total)));
         b.newline();
         if item.quantity > 1 {
             b.text(&format!("  {}x {}", item.quantity, cents_str(item.unit_price_cents)));
@@ -133,9 +148,14 @@ async fn write_to_pdf(output_path: &str, p: &PrintReceiptPayload) -> Result<(), 
         "---".into(),
     ];
     for item in &order.items {
+        let name = if item.product_name.is_empty() {
+            &item.product_id[item.product_id.len().saturating_sub(8)..]
+        } else {
+            item.product_name.as_str()
+        };
         lines.push(format!("  {}x {} = {}",
             item.quantity,
-            &item.product_id[item.product_id.len().saturating_sub(8)..],
+            name,
             cents_str(item.unit_price_cents * item.quantity as i64),
         ));
     }

@@ -7,7 +7,7 @@ COPY backend/package*.json backend/
 COPY ui/package*.json ui/
 COPY tauri/package*.json tauri/
 COPY packages/shared/package*.json packages/shared/
-RUN npm i
+RUN npm ci
 
 COPY . .
 RUN mkdir -p /app/backend/node_modules

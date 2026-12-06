@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "typecheck": "tsc --noEmit",
     "build": "TAURI_BUILD=1 next build",
     "build:web": "next build",
     "start": "next start"

@@ -9,6 +9,11 @@
   ],
   "scripts": {
     "dev": "npm run dev --workspaces --if-present",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspace=@local-res/shared && npm run build --workspace=backend && npm run build --workspace=ui",
+    "build:shared": "npm run build --workspace=@local-res/shared",
+    "typecheck": "npm run typecheck --workspace=@local-res/shared && npm run typecheck --workspace=backend && npm run typecheck --workspace=ui",
+    "test": "npm run test --workspace=backend",
+    "check:rust": "cargo check --manifest-path tauri/src-tauri/Cargo.toml",
+    "test:rust": "cargo test --manifest-path tauri/src-tauri/Cargo.toml"
   }
 }

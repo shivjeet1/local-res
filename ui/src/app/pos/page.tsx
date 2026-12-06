@@ -4,27 +4,41 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import {
   useOpenOrders, useMenu, useTables, useCreateOrderMutation,
-  useAddItemMutation, useRemoveItemMutation,
+  useAddItemMutation, useRemoveItemMutation, useUpdateItemMutation,
+  useUpdateOrderNotesMutation,
   useUpdateStatusMutation, useVoidOrderMutation, useToggleGstMutation,
   useOrderReadyNotification,
 } from "@/lib/queries";
 import { usePosStore } from "@/lib/store";
-import { centsToDisplay, type Order, type OrderStatus, type Product } from "@/lib/ipc";
+import { centsToDisplay, type Order, type OrderStatus, type Product, type RestaurantTable } from "@/lib/ipc";
 import OrderStatusBadge from "@/components/OrderStatusBadge";
 
 // ── Left: Open orders panel ───────────────────────────────────────────────────
 
 function OrdersPanel({
-  activeId, onSelect, tableMap,
-}: { activeId: string | null; onSelect: (id: string) => void; tableMap: Map<string, string> }) {
+  activeId, onSelect, tableMap, tables,
+}: {
+  activeId: string | null;
+  onSelect: (id: string) => void;
+  tableMap: Map<string, string>;
+  tables: RestaurantTable[];
+}) {
   const { data: orders = [], isLoading } = useOpenOrders();
   const createOrder = useCreateOrderMutation();
   const user = usePosStore((s) => s.user);
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<OrderStatus | "ALL">("ALL");
+  const [newTableId, setNewTableId] = useState("");
 
   const canCreate = user?.role !== "KITCHEN";
+
+  function createNewOrder() {
+    createOrder.mutateAsync({ tableId: newTableId || undefined }).then((o) => {
+      setNewTableId("");
+      onSelect(o.id);
+    });
+  }
 
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
@@ -45,13 +59,27 @@ function OrdersPanel({
         <div className="flex items-center justify-between">
           <span className="font-mono text-xs text-muted tracking-widest font-semibold">ORDERS</span>
           {canCreate && (
-            <button
-              onClick={() => createOrder.mutateAsync({}).then(o => onSelect(o.id))}
-              disabled={createOrder.isPending}
-              className="font-mono text-[10px] font-bold px-3 py-1.5 rounded-md transition-all disabled:opacity-40 text-accent border border-accent-border hover:bg-accent-dim focus:ring-2 focus:ring-accent focus:outline-none"
-              aria-label="Create new order">
-              + NEW
-            </button>
+            <div className="flex items-center gap-1.5">
+              {tables.length > 0 && (
+                <select
+                  value={newTableId}
+                  onChange={(e) => setNewTableId(e.target.value)}
+                  className="max-w-[92px] bg-surface-2 border border-border rounded-md px-1.5 py-1.5 font-mono text-[9px] text-foreground focus:outline-none focus:ring-2 focus:ring-accent"
+                  aria-label="Table for new order">
+                  <option value="">NO TABLE</option>
+                  {tables.filter((t) => !t.deletedAt).map((t) => (
+                    <option key={t.id} value={t.id}>{t.label}</option>
+                  ))}
+                </select>
+              )}
+              <button
+                onClick={createNewOrder}
+                disabled={createOrder.isPending}
+                className="font-mono text-[10px] font-bold px-3 py-1.5 rounded-md transition-all disabled:opacity-40 text-accent border border-accent-border hover:bg-accent-dim focus:ring-2 focus:ring-accent focus:outline-none"
+                aria-label="Create new order">
+                + NEW
+              </button>
+            </div>
           )}
         </div>
         
@@ -280,13 +308,197 @@ function MenuPanel({ onClearActiveId, onAddItem, activeOrderId, setShowCartOnMob
 
 // ── Right: Cart / active order ────────────────────────────────────────────────
 
+function CartLine({
+  item, orderId, canModify, fallbackName,
+}: {
+  item: any;
+  orderId: string;
+  canModify: boolean;
+  fallbackName?: string;
+}) {
+  const updateItem = useUpdateItemMutation();
+  const removeItem = useRemoveItemMutation();
+  const [editingNote, setEditingNote] = useState(false);
+  const [noteDraft, setNoteDraft] = useState<string>(item.notes ?? "");
+
+  const name = item.productName || fallbackName || item.productId.slice(-8);
+  const busy = updateItem.isPending || removeItem.isPending;
+
+  function setQuantity(next: number) {
+    if (next < 1) {
+      if (confirm(`Remove "${name}" from this order?`)) {
+        removeItem.mutate({ orderId, itemId: item.id });
+      }
+      return;
+    }
+    updateItem.mutate({
+      orderId, itemId: item.id, quantity: next, notes: item.notes ?? null,
+    });
+  }
+
+  function saveNote() {
+    updateItem.mutate(
+      {
+        orderId, itemId: item.id, quantity: item.quantity,
+        notes: noteDraft.trim() || null,
+      },
+      { onSuccess: () => setEditingNote(false) },
+    );
+  }
+
+  return (
+    <div className="px-6 py-4 border-b border-border/50 group bg-surface-1 hover:bg-surface-2 transition-colors">
+      <div className="flex items-center gap-3">
+        <div className="flex-1 min-w-0">
+          <div className="text-[13px] font-medium text-foreground truncate mb-1">{name}</div>
+          <div className="font-mono text-[11px] text-muted font-medium">
+            {item.quantity} × {centsToDisplay(item.unitPriceCents)}
+          </div>
+        </div>
+
+        {canModify && (
+          <div className="flex items-center border border-border rounded-lg overflow-hidden flex-shrink-0">
+            <button
+              onClick={() => setQuantity(item.quantity - 1)}
+              disabled={busy}
+              className="w-7 h-7 font-mono text-sm text-muted hover:text-foreground hover:bg-surface-3 disabled:opacity-40 focus:outline-none"
+              aria-label={`Decrease quantity of ${name}`}>
+              −
+            </button>
+            <span className="w-7 text-center font-mono text-[12px] font-bold text-foreground" aria-live="polite">
+              {item.quantity}
+            </span>
+            <button
+              onClick={() => setQuantity(item.quantity + 1)}
+              disabled={busy}
+              className="w-7 h-7 font-mono text-sm text-muted hover:text-foreground hover:bg-surface-3 disabled:opacity-40 focus:outline-none"
+              aria-label={`Increase quantity of ${name}`}>
+              +
+            </button>
+          </div>
+        )}
+
+        <div className="font-mono text-[13px] font-bold text-foreground flex-shrink-0 w-16 text-right">
+          {centsToDisplay(item.unitPriceCents * item.quantity)}
+        </div>
+
+        {canModify && (
+          <div className="flex items-center flex-shrink-0">
+            <button
+              onClick={() => { setNoteDraft(item.notes ?? ""); setEditingNote(v => !v); }}
+              className={`w-7 h-7 flex items-center justify-center rounded-full focus:outline-none ${item.notes ? "text-amber-500" : "text-muted opacity-0 group-hover:opacity-100 focus:opacity-100"} hover:bg-surface-3`}
+              aria-label={`Edit note for ${name}`}>
+              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+              </svg>
+            </button>
+            <button
+              onClick={() => removeItem.mutate({ orderId, itemId: item.id })}
+              disabled={removeItem.isPending}
+              className="w-7 h-7 flex items-center justify-center font-mono text-[14px] text-red-500 hover:bg-red-500/10 rounded-full focus:outline-none disabled:opacity-40"
+              aria-label={`Remove ${name}`}>
+              ×
+            </button>
+          </div>
+        )}
+      </div>
+
+      {editingNote && canModify ? (
+        <div className="mt-3 flex items-center gap-2">
+          <input
+            autoFocus
+            value={noteDraft}
+            onChange={(e) => setNoteDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") saveNote();
+              if (e.key === "Escape") setEditingNote(false);
+            }}
+            placeholder="Line note (e.g. no onions)"
+            className="flex-1 bg-surface-2 border border-border rounded-lg px-3 py-1.5 text-[11px] text-foreground placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
+          />
+          <button onClick={saveNote} disabled={busy}
+            className="font-mono text-[10px] font-bold px-2.5 py-1.5 rounded-md text-accent border border-accent-border hover:bg-accent-dim disabled:opacity-40">
+            SAVE
+          </button>
+        </div>
+      ) : item.notes ? (
+        <div className="mt-2 font-mono text-[10px] text-amber-600 bg-amber-500/10 border border-amber-500/20 rounded-md px-2 py-1 inline-block">
+          {item.notes}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function OrderNotes({
+  orderId, notes, canEdit,
+}: { orderId: string; notes: string | null; canEdit: boolean }) {
+  const updateNotes = useUpdateOrderNotesMutation();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(notes ?? "");
+
+  function save() {
+    updateNotes.mutate(
+      { orderId, notes: draft.trim() || null },
+      { onSuccess: () => setEditing(false) },
+    );
+  }
+
+  if (editing) {
+    return (
+      <div className="px-6 py-3 border-b border-border bg-surface-1">
+        <textarea
+          autoFocus
+          rows={2}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="Order note (allergies, service instructions…)"
+          className="w-full bg-surface-2 border border-border rounded-lg px-3 py-2 text-[11px] text-foreground placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent resize-none"
+        />
+        <div className="flex items-center gap-2 mt-2">
+          <button onClick={save} disabled={updateNotes.isPending}
+            className="font-mono text-[10px] font-bold px-2.5 py-1.5 rounded-md text-accent border border-accent-border hover:bg-accent-dim disabled:opacity-40">
+            SAVE NOTE
+          </button>
+          <button onClick={() => { setDraft(notes ?? ""); setEditing(false); }}
+            className="font-mono text-[10px] px-2.5 py-1.5 rounded-md text-muted hover:text-foreground">
+            CANCEL
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!notes && !canEdit) return null;
+
+  return (
+    <div className="px-6 py-2.5 border-b border-border bg-surface-1">
+      {notes ? (
+        <button
+          type="button"
+          onClick={() => canEdit && setEditing(true)}
+          className="w-full text-left font-mono text-[10px] text-amber-600 leading-relaxed hover:text-amber-500 focus:outline-none"
+          title={canEdit ? "Click to edit order note" : undefined}>
+          NOTE: {notes}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setEditing(true)}
+          className="font-mono text-[10px] text-muted hover:text-foreground tracking-wider focus:outline-none">
+          + ADD ORDER NOTE
+        </button>
+      )}
+    </div>
+  );
+}
+
 function CartPanel({
  orderId, productMap, tableMap, showCartOnMobile, setShowCartOnMobile,
 }: { orderId: string; productMap: Map<string, Product>; tableMap: Map<string, string>; showCartOnMobile?: boolean; setShowCartOnMobile?: (v: boolean) => void }) {
   const { data: orders = [] } = useOpenOrders();
   const order = orders.find(o => o.id === orderId);
 
-  const removeItem   = useRemoveItemMutation();
   const updateStatus = useUpdateStatusMutation();
   const voidOrder    = useVoidOrderMutation();
   const toggleGst    = useToggleGstMutation();
@@ -333,38 +545,21 @@ function CartPanel({
         </div>
       </div>
 
+      {/* Order-level note */}
+      <OrderNotes key={order.id} orderId={order.id} notes={order.notes} canEdit={canModify} />
+
       {/* Items list */}
       <div className="flex-1 overflow-y-auto scrollable bg-background/50">
         <div className="flex flex-col">
-          {activeItems.map((item: any, i: number) => {
-            const product = productMap.get(item.productId);
-            return (
-              <div key={item.id}
-                   className="flex items-center gap-3 px-6 py-4 border-b border-border/50 group bg-surface-1 hover:bg-surface-2 transition-colors fade-up"
-                   style={{ animationDelay: `${i * 0.04}s` }}>
-                <div className="flex-1 min-w-0">
-                  <div className="text-[13px] font-medium text-foreground truncate mb-1">
-                    {product?.name ?? item.productId.slice(-8)}
-                  </div>
-                  <div className="font-mono text-[11px] text-muted font-medium">
-                    {item.quantity} × {centsToDisplay(item.unitPriceCents)}
-                  </div>
-                </div>
-                <div className="font-mono text-[13px] font-bold text-foreground flex-shrink-0">
-                  {centsToDisplay(item.unitPriceCents * item.quantity)}
-                </div>
-                {canModify && (
-                  <button
-                    onClick={() => removeItem.mutate({ orderId: order.id, itemId: item.id })}
-                    disabled={removeItem.isPending}
-                    className="opacity-0 group-hover:opacity-100 font-mono text-[14px] transition-opacity w-8 h-8 flex items-center justify-center flex-shrink-0 text-red-500 hover:bg-red-500/10 rounded-full focus:opacity-100 focus:outline-none"
-                    aria-label="Remove item">
-                    ×
-                  </button>
-                )}
-              </div>
-            );
-          })}
+          {activeItems.map((item: any) => (
+            <CartLine
+              key={item.id}
+              item={item}
+              orderId={order.id}
+              canModify={canModify}
+              fallbackName={productMap.get(item.productId)?.name}
+            />
+          ))}
         </div>
         {activeItems.length === 0 && (
           <div className="p-10 flex flex-col items-center justify-center opacity-60">
@@ -552,7 +747,7 @@ export default function PosPage() {
         </div>
       )}
 
-      <OrdersPanel activeId={activeOrderId} onSelect={setActiveOrderId} tableMap={tableMap} />
+      <OrdersPanel activeId={activeOrderId} onSelect={setActiveOrderId} tableMap={tableMap} tables={tables ?? []} />
       <MenuPanel onClearActiveId={() => setActiveOrderId(null)} onAddItem={handleAddItem} activeOrderId={activeOrderId} setShowCartOnMobile={setShowCartOnMobile} />
       {activeOrderId
         ? <CartPanel orderId={activeOrderId} productMap={productMap} tableMap={tableMap} showCartOnMobile={showCartOnMobile} setShowCartOnMobile={setShowCartOnMobile} />

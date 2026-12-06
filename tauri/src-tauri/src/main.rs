@@ -3,16 +3,19 @@
 
 mod auth_state;
 mod commands;
+mod config;
 mod db;
 mod error;
 mod models;
 mod sync;
+mod sync_state;
 mod sync_trigger;
 
-use std::path::PathBuf;
 use std::time::Duration;
 use tauri::Manager;
 use auth_state::AuthState;
+use config::AppConfig;
+use sync_state::SyncState;
 use sync_trigger::SyncTrigger;
 
 fn main() {
@@ -24,17 +27,26 @@ fn main() {
             .build(),
         )
         .setup(|app| {
+            // ── Runtime config / data dir ────────────────────────────────
+            let data_dir = app.path().app_data_dir()?;
+            let config = AppConfig::load(data_dir)
+                .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+            app.manage(config.clone());
+
             // ── Database ─────────────────────────────────────────────────
-            let db_path = app_db_path(app.handle())?;
-            let pool = db::init_pool(&db_path)
+            let pool = db::init_pool(&config.data_dir.join("pos.db"))
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             app.manage(pool.clone());
 
-            // ── Auth state ───────────────────────────────────────────────
-            // In-memory for now (see auth_state.rs for why this isn't the
-            // full Stronghold vault yet). Managed so every command can read
-            // it via tauri::State<'_, AuthState>.
-            app.manage(AuthState::default());
+            // ── Auth state (restored from disk when possible) ────────────
+            let auth = AuthState::default();
+            if let Some(session) = AuthState::load(&config.session_path()) {
+                auth.set(session);
+            }
+            app.manage(auth);
+
+            // ── Sync status (observed by the UI) ─────────────────────────
+            app.manage(SyncState::default());
 
             // ── Debounce channel (trigger-on-write) ──────────────────────
             // Commands that mutate local data call trigger.send(()) so a
@@ -45,6 +57,7 @@ fn main() {
             // ── Background sync task ─────────────────────────────────────
             let pool_tick = pool.clone();
             let auth_handle = app.handle().clone();
+            let config_tick = config.clone();
 
             tauri::async_runtime::spawn(async move {
                 // 30 s baseline ticker — fires even with no write activity,
@@ -73,31 +86,53 @@ fn main() {
                         while rx.try_recv().is_ok() {}
                     }
 
+                    // Extend the access token daily so a terminal that is used
+                    // regularly never loses cloud sync to the 7-day TTL.
+                    const JWT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+                    let auth_state = auth_handle.state::<AuthState>();
+                    if auth_state.jwt_needs_refresh(JWT_MAX_AGE_MS) {
+                        if let Some((_, _, jwt)) = auth_state.cloud_credentials() {
+                            match sync::refresh_cloud_jwt(&config_tick.cloud_base, &jwt).await {
+                                Some(token) => auth_state.update_jwt(
+                                    token,
+                                    crate::db::now_ms(),
+                                    &config_tick.session_path(),
+                                ),
+                                None => eprintln!("[sync] token refresh failed; will retry"),
+                            }
+                        }
+                    }
+
                     // Read current credentials — if offline or not logged in
                     // yet, skip this tick silently (correct offline behavior).
-                    let auth_state = auth_handle.state::<AuthState>();
                     let Some((restaurant_id, device_id, jwt)) =
                         auth_state.cloud_credentials()
                     else {
                         continue;
                     };
 
-                    let pool = pool_tick.clone();
-                    let (rid2, jwt2) = (restaurant_id.clone(), jwt.clone());
+                    let status = auth_handle.state::<SyncState>();
+                    status.begin();
 
-                    // Push and pull run sequentially: push first so the
-                    // cloud has our latest before we pull (avoids us
-                    // immediately getting our own rows back as conflicts).
-                    match sync::push_dirty(pool.clone(), device_id, restaurant_id, jwt).await {
-                        Ok(n) if n > 0 => println!("[sync] pushed {n} rows"),
-                        Ok(_)          => {}
-                        Err(e)         => println!("[sync] push error: {e}"),
-                    }
-
-                    match sync::pull_from_cloud(pool, rid2, jwt2).await {
-                        Ok(n) if n > 0 => println!("[sync] pulled {n} rows"),
-                        Ok(_)          => {}
-                        Err(e)         => println!("[sync] pull error: {e}"),
+                    // Push then pull in one cycle. Push first so the cloud
+                    // has our latest rows before we pull.
+                    match sync::sync_once(
+                        pool_tick.clone(),
+                        config_tick.cloud_base.clone(),
+                        restaurant_id,
+                        device_id,
+                        jwt,
+                    ).await {
+                        Ok((pushed, pulled, rejected)) => {
+                            status.success(pushed, pulled, rejected);
+                            if pushed > 0 || pulled > 0 {
+                                println!("[sync] pushed {pushed}, pulled {pulled}, rejected {rejected}");
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[sync] error: {err}");
+                            status.failure(err);
+                        }
                     }
                 }
             });
@@ -107,6 +142,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::auth::auth_user,
             commands::auth::get_current_user,
+            commands::auth::refresh_session,
             commands::auth::logout,
             commands::products::fetch_menu,
             commands::products::create_product,
@@ -116,22 +152,19 @@ fn main() {
             commands::orders::get_order,
             commands::orders::save_order_locally,
             commands::orders::add_order_item,
+            commands::orders::update_order_item,
             commands::orders::remove_order_item,
             commands::orders::update_order_status,
             commands::orders::toggle_order_gst,
+            commands::orders::update_order_notes,
             commands::orders::void_order,
             sync::trigger_sync,
+            sync_state::get_sync_status,
             commands::printer::print_receipt,
             commands::export::export_orders_csv,
         ])
         .run(tauri::generate_context!())
         .expect("Tauri app failed to start");
-}
-
-fn app_db_path(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir = app.path().app_data_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir.join("pos.db"))
 }
 
 fn argon2_derive_key(password: Vec<u8>) -> Vec<u8> {

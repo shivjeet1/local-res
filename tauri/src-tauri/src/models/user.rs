@@ -57,6 +57,7 @@ pub struct AuthPayload {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthResult {
-    pub user:  User,
-    pub token: Option<String>,   // None when logged in offline without cloud connectivity
+    pub user:      User,
+    pub token:     Option<String>,   // None when logged in offline without cloud connectivity
+    pub device_id: String,
 }

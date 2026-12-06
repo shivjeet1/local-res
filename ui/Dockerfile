@@ -34,6 +34,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/ui/package.json ./ui/
 COPY --from=builder /app/ui/node_modules ./ui/node_modules
 COPY --from=builder /app/ui/.next ./ui/.next
+COPY --from=builder /app/ui/public ./ui/public
 COPY --from=builder /app/ui/next.config.js ./ui/next.config.js
 COPY --from=builder /app/packages/shared/package.json ./packages/shared/
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist

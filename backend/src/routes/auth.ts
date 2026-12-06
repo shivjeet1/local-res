@@ -1,7 +1,7 @@
 // src/routes/auth.ts
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { loginUser } from "../auth/auth.service.js";
+import { loginUser, refreshToken, requireAuth } from "../auth/auth.service.js";
 
 const LoginSchema = z.object({
   email:    z.string().email(),
@@ -9,29 +9,23 @@ const LoginSchema = z.object({
 });
 
 export async function authRoutes(app: FastifyInstance) {
-  // POST /auth/login
-  app.post("/login", async (req, reply) => {
+  // POST /auth/login — strict per-route limit: bcrypt is expensive and this is
+  // the primary credential-guessing surface.
+  app.post("/login", {
+    config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+  }, async (req, reply) => {
     const body = LoginSchema.safeParse(req.body);
     if (!body.success) {
-      return reply.code(400).send({ error: body.error.flatten() });
+      return reply.code(400).send({ success: false, error: body.error.flatten() });
     }
     const result = await loginUser(body.data.email, body.data.password);
     return reply.send({ success: true, data: result });
   });
 
-  // POST /auth/refresh — exchange valid token for a fresh one
-  app.post("/refresh", async (req, reply) => {
-    const header = req.headers.authorization;
-    if (!header?.startsWith("Bearer ")) {
-      return reply.code(401).send({ error: "Missing token" });
-    }
-    const { verifyToken, signToken } = await import("../auth/auth.service.js");
-    try {
-      const payload = verifyToken(header.slice(7));
-      const token   = signToken(payload);
-      return reply.send({ success: true, data: { token } });
-    } catch {
-      return reply.code(401).send({ error: "Invalid token" });
-    }
+  // POST /auth/refresh — re-issue a token after checking the user still exists
+  // and still has the same role. Requires a currently-valid token.
+  app.post("/refresh", { preHandler: requireAuth }, async (req, reply) => {
+    const token = await refreshToken(req.jwtPayload!.sub);
+    return reply.send({ success: true, data: { token } });
   });
 }

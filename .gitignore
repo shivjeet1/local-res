@@ -16,7 +16,7 @@ node_modules/
 dist/
 build/
 coverage/
-*lock.json
+# Lockfiles are intentionally committed for reproducible installs.
 
 # Next.js
 .next/
@@ -40,4 +40,13 @@ target/
 
 # Misc
 .vercel
-\n# K8s Secrets\nk8s/secrets.yaml\n
+
+# Local secrets and generated runtime config
+k8s/secrets.yaml
+k8s/*.secret.yaml
+.env
+.env.*
+!.env.example
+
+# TypeScript incremental build state
+*.tsbuildinfo

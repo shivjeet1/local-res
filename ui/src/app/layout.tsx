@@ -25,7 +25,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             `,
           }}
         />
-  <link rel="manifest" href="/manifest.json" />
+        <link rel="manifest" href="/manifest.json" />
+        <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+        <link rel="apple-touch-icon" href="/icon-192.png" />
+        <meta name="theme-color" content="#000000" />
+        <script src="/runtime-config.js" />
       </head>
       <body>
         <Providers>{children}</Providers>

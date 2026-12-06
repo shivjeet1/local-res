@@ -15,6 +15,7 @@ interface SessionSlice {
   setUser:        (u: User | null) => void;
   setRestaurant:  (id: string) => void;
   setJwt:         (token: string | null) => void;
+  setDeviceId:    (id: string) => void;
   clearSession:   () => void;
 }
 
@@ -53,10 +54,15 @@ type PosStore = SessionSlice & OrderDraftSlice & UiSlice;
 function generateDeviceId(): string {
   if (typeof window === "undefined") return "ssr_device";
   try {
-    const stored = sessionStorage.getItem("__device_id");
+    // localStorage, not sessionStorage: a terminal keeps one identity across
+    // restarts and tabs. The Rust side persists the same value in app data and
+    // returns it on login.
+    const stored = localStorage.getItem("__device_id");
     if (stored) return stored;
-    const id = `dev_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    sessionStorage.setItem("__device_id", id);
+    const id = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? `dev_${crypto.randomUUID()}`
+      : `dev_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem("__device_id", id);
     return id;
   } catch {
     return `dev_${Date.now()}`;
@@ -74,6 +80,7 @@ export const usePosStore = create<PosStore>()(
       setUser:        (user)         => set({ user }),
       setRestaurant:  (restaurantId) => set({ restaurantId }),
       setJwt:         (jwt)          => set({ jwt }),
+      setDeviceId:    (deviceId)     => set({ deviceId }),
       clearSession:   ()             => set({ user: null, restaurantId: null, jwt: null, draftItems: [] }),
 
       // Draft
@@ -122,7 +129,7 @@ export const usePosStore = create<PosStore>()(
     {
       name:    "pos-store",
       storage: createJSONStorage(() =>
-        typeof window !== "undefined" ? sessionStorage : {
+        typeof window !== "undefined" ? localStorage : {
           getItem:    () => null,
           setItem:    () => {},
           removeItem: () => {},

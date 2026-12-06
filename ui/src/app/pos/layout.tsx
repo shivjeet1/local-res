@@ -5,6 +5,7 @@ import { useCurrentUser, useLogoutMutation } from "@/lib/queries";
 import { usePosStore } from "@/lib/store";
 import { useRouter, usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import SyncIndicator from "@/components/SyncIndicator";
 
 export default function PosLayout({ children }: { children: React.ReactNode }) {
   const { data: user, isLoading, isError } = useCurrentUser();
@@ -27,7 +28,9 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
       // Route guards
       if (user.role === "KITCHEN" && pathname !== "/pos/kitchen") {
         router.replace("/pos/kitchen");
-      } else if (user.role === "STAFF" && pathname.startsWith("/pos/admin")) {
+      } else if (user.role === "STAFF" && (
+        pathname.startsWith("/pos/admin") || pathname.startsWith("/pos/menu")
+      )) {
         router.replace("/pos");
       }
     }
@@ -88,8 +91,7 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
   } else if (isStaff) {
     navItems = [
       { href: "/pos", label: "Orders & New", short: "POS", exact: true },
-      { href: "/pos/menu", label: "Menu", short: "MENU" },
-      // "Customers" route doesn't exist, we skip for now to not break the app.
+      // Menu management is admin-only; staff sell from the menu on /pos.
     ];
   }
 
@@ -100,6 +102,9 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
         <div className="flex-1 min-w-0 overflow-hidden relative">
            {/* Add a floating logout/theme toggle for Kitchen */}
            <div className="absolute top-3 right-4 z-50 flex items-center gap-2">
+             <div className="bg-surface-1 rounded-full shadow-md">
+               <SyncIndicator compact />
+             </div>
              <button onClick={toggleTheme} className="w-10 h-10 flex items-center justify-center bg-surface-1 rounded-full shadow-md text-muted hover:text-foreground">
                {theme === 'dark' ? '☼' : '☾'}
              </button>
@@ -155,6 +160,8 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
         })}
 
         <div className="flex-1" />
+
+        <SyncIndicator compact={isAdmin} />
 
         {/* Theme Toggle */}
         <button

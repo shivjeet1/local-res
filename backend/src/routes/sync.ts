@@ -1,291 +1,583 @@
 // src/routes/sync.ts
-// Cloud side of the LWW sync engine.
-// Push:  device POSTs dirty rows → cloud resolves conflicts → returns ACK
-// Pull:  device GETs rows modified after its last checkpoint
+//
+// Sync protocol v2.
+//
+// Push:  device POSTs dirty rows (camelCase, epoch ms). Server forces tenant
+//        ownership, resolves LWW conflicts, returns canonical rows to apply.
+// Pull:  device GETs per-entity keyset pages `(updatedAt, id)` with `hasMore`.
+//        Cursors advance only after the device commits a page.
+// Bootstrap: first-run import of users/menu/tables/open orders.
 
 import { FastifyInstance } from "fastify";
-import { z } from "zod";
-import { unscopedPrisma as prisma } from "../prisma/client.js";
+import { prisma } from "../prisma/client.js";
 import { requireAuth } from "../auth/auth.service.js";
 import { broadcastToRestaurant } from "../realtime.js";
+import { audit } from "../audit.js";
+import { HttpError } from "../lib/http-error.js";
+import { assertTransition } from "../domain/orders.js";
+import type { JwtPayload } from "../auth/auth.service.js";
+import {
+  PushSchema, CursorsSchema, ENTITIES, type Entity,
+} from "../sync/contract.js";
 
-// ── Shared row schemas ──────────────────────────────────────────────────────
+// ── Wire schemas ────────────────────────────────────────────────────────────
+// Kept in ../sync/contract.ts so tests and other tooling can import them
+// without pulling in Prisma/auth configuration.
 
-const BaseRow = z.object({
-  id:           z.string(),
-  restaurantId: z.string(),
-  createdAt:    z.number(),   // Unix ms from SQLite
-  updatedAt:    z.number(),
-  deletedAt:    z.number().nullable(),
+// ── Serialization (Prisma Date -> epoch ms) ─────────────────────────────────
+
+type Row = Record<string, any>;
+const ms = (d: Date | null | undefined): number | null => d ? d.getTime() : null;
+
+const userOut = (u: Row) => ({
+  id: u.id, restaurantId: u.restaurantId, name: u.name, email: u.email,
+  role: u.role, createdAt: ms(u.createdAt), updatedAt: ms(u.updatedAt),
+  deletedAt: ms(u.deletedAt),
+});
+const userBootstrapOut = (u: Row) => ({ ...userOut(u), passwordHash: u.passwordHash });
+const categoryOut = (c: Row) => ({
+  id: c.id, restaurantId: c.restaurantId, name: c.name, sortOrder: c.sortOrder,
+  createdAt: ms(c.createdAt), updatedAt: ms(c.updatedAt), deletedAt: ms(c.deletedAt),
+});
+const productOut = (p: Row) => ({
+  id: p.id, restaurantId: p.restaurantId, categoryId: p.categoryId, name: p.name,
+  description: p.description, priceCents: p.priceCents, taxRatePct: p.taxRatePct,
+  isAvailable: p.isAvailable, imageUrl: p.imageUrl,
+  createdAt: ms(p.createdAt), updatedAt: ms(p.updatedAt), deletedAt: ms(p.deletedAt),
+});
+const tableOut = (t: Row) => ({
+  id: t.id, restaurantId: t.restaurantId, label: t.label, capacity: t.capacity,
+  createdAt: ms(t.createdAt), updatedAt: ms(t.updatedAt), deletedAt: ms(t.deletedAt),
+});
+const orderOut = (o: Row) => ({
+  id: o.id, restaurantId: o.restaurantId, tableId: o.tableId, userId: o.userId,
+  deviceId: o.deviceId, status: o.status, notes: o.notes, applyGst: o.applyGst,
+  subtotalCents: o.subtotalCents, taxCents: o.taxCents, totalCents: o.totalCents,
+  paidAt: ms(o.paidAt), createdAt: ms(o.createdAt), updatedAt: ms(o.updatedAt),
+  deletedAt: ms(o.deletedAt),
+});
+const itemOut = (i: Row) => ({
+  id: i.id, restaurantId: i.restaurantId, orderId: i.orderId, productId: i.productId,
+  deviceId: i.deviceId, quantity: i.quantity, unitPriceCents: i.unitPriceCents,
+  productName: i.productName ?? "", taxRatePct: i.taxRatePct ?? 0, notes: i.notes,
+  createdAt: ms(i.createdAt), updatedAt: ms(i.updatedAt), deletedAt: ms(i.deletedAt),
 });
 
-const OrderRow = BaseRow.extend({
-  tableId:       z.string().nullable(),
-  userId:        z.string(),
-  deviceId:      z.string(),
-  status:        z.enum(["OPEN","SENT_TO_KITCHEN","READY","COMPLETED","VOIDED"]),
-  notes:         z.string().nullable(),
-  applyGst:      z.boolean().default(true),
-  subtotalCents: z.number().int(),
-  taxCents:      z.number().int(),
-  totalCents:    z.number().int(),
-  paidAt:        z.number().nullable(),
-});
+// Device clocks are not trustworthy. A timestamp in the future would poison
+// the global `(updatedAt, id)` pull cursor (every later server write would
+// sort before it), so clamp all client timestamps to server time.
+const clampDate = (value: number | null) =>
+  value === null ? null : new Date(Math.min(value, Date.now()));
 
-const OrderItemRow = BaseRow.extend({
-  orderId:        z.string(),
-  productId:      z.string(),
-  deviceId:       z.string(),
-  quantity:       z.number().int().positive(),
-  unitPriceCents: z.number().int(),
-  notes:          z.string().nullable(),
-});
-
-const ProductRow = BaseRow.extend({
-  categoryId:   z.string().nullable(),
-  name:         z.string(),
-  description:  z.string().nullable(),
-  priceCents:   z.number().int(),
-  taxRatePct:   z.number(),
-  isAvailable:  z.boolean(),
-  imageUrl:     z.string().nullable(),
-});
-
-const PushSchema = z.object({
-  deviceId:     z.string(),
-  restaurantId: z.string(),
-  orders:       z.array(OrderRow).default([]),
-  orderItems:   z.array(OrderItemRow).default([]),
-  products:     z.array(ProductRow).default([]),
-});
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
-
-const msToDate = (ms: number | null) => ms ? new Date(ms) : null;
-
-/** LWW: only update if incoming updatedAt > DB updatedAt */
-async function lwwOrder(row: z.infer<typeof OrderRow>, restaurantId: string) {
-  const existing = await prisma.order.findFirst({
-    where: { id: row.id, restaurantId },
-    select: { updatedAt: true },
-  });
-
-  const incomingMs = row.updatedAt;
-  const existingMs = existing?.updatedAt.getTime() ?? 0;
-
-  if (incomingMs <= existingMs) return { id: row.id, action: "skipped" as const };
-
-  await prisma.order.upsert({
-    where:  { id: row.id },
-    create: {
-      id:            row.id,
-      restaurantId:  row.restaurantId,
-      tableId:       row.tableId,
-      userId:        row.userId,
-      deviceId:      row.deviceId,
-      status:        row.status,
-      notes:         row.notes,
-      applyGst:      row.applyGst,
-      subtotalCents: row.subtotalCents,
-      taxCents:      row.taxCents,
-      totalCents:    row.totalCents,
-      paidAt:        msToDate(row.paidAt),
-      createdAt:     new Date(row.createdAt),
-      updatedAt:     new Date(row.updatedAt),
-      deletedAt:     msToDate(row.deletedAt),
-      syncedAt:      new Date(),
-    },
-    update: {
-      status:        row.status,
-      notes:         row.notes,
-      applyGst:      row.applyGst,
-      subtotalCents: row.subtotalCents,
-      taxCents:      row.taxCents,
-      totalCents:    row.totalCents,
-      paidAt:        msToDate(row.paidAt),
-      updatedAt:     new Date(row.updatedAt),
-      deletedAt:     msToDate(row.deletedAt),
-      syncedAt:      new Date(),
-    },
-  });
-
-  return { id: row.id, action: "written" as const };
+function emptyEntityMap<T>(make: () => T): Record<Entity, T> {
+  return {
+    users: make(), categories: make(), products: make(),
+    tables: make(), orders: make(), orderItems: make(),
+  };
 }
 
-async function lwwOrderItem(row: z.infer<typeof OrderItemRow>, restaurantId: string) {
-  const existing = await prisma.orderItem.findFirst({
-    where: { id: row.id, restaurantId },
-    select: { updatedAt: true },
+// ── Pull paging ─────────────────────────────────────────────────────────────
+
+interface Cursor { updatedAt: number; id: string }
+
+async function page(
+  model: any,
+  restaurantId: string,
+  cursor: Cursor,
+  limit: number,
+): Promise<{ rows: Row[]; next: Cursor & { hasMore: boolean } }> {
+  const rows: Row[] = await model.findMany({
+    where: {
+      restaurantId,
+      OR: [
+        { updatedAt: { gt: new Date(cursor.updatedAt) } },
+        {
+          AND: [
+            { updatedAt: new Date(cursor.updatedAt) },
+            { id: { gt: cursor.id } },
+          ],
+        },
+      ],
+    },
+    orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+    take: limit + 1,
   });
 
-  if (row.updatedAt <= (existing?.updatedAt.getTime() ?? 0)) {
-    return { id: row.id, action: "skipped" as const };
+  const hasMore = rows.length > limit;
+  const included = hasMore ? rows.slice(0, limit) : rows;
+  const last = included[included.length - 1];
+  return {
+    rows: included,
+    next: last
+      ? { updatedAt: last.updatedAt.getTime(), id: last.id, hasMore }
+      : { ...cursor, hasMore: false },
+  };
+}
+
+// ── Push helpers ────────────────────────────────────────────────────────────
+
+interface Rejection { entity: Entity; id: string; reason: string }
+
+async function ownsTable(restaurantId: string, tableId: string): Promise<boolean> {
+  return Boolean(await prisma.restaurantTable.findFirst({
+    where: { id: tableId, restaurantId, deletedAt: null }, select: { id: true },
+  }));
+}
+async function ownsUser(restaurantId: string, userId: string): Promise<boolean> {
+  return Boolean(await prisma.user.findFirst({
+    where: { id: userId, restaurantId, deletedAt: null }, select: { id: true },
+  }));
+}
+async function ownsProduct(restaurantId: string, productId: string): Promise<boolean> {
+  return Boolean(await prisma.product.findFirst({
+    where: { id: productId, restaurantId, deletedAt: null }, select: { id: true },
+  }));
+}
+async function ownsCategory(restaurantId: string, categoryId: string): Promise<boolean> {
+  return Boolean(await prisma.category.findFirst({
+    where: { id: categoryId, restaurantId, deletedAt: null }, select: { id: true },
+  }));
+}
+
+async function recalcOrder(orderId: string, restaurantId: string): Promise<Row | null> {
+  const order = await prisma.order.findFirst({
+    where: { id: orderId, restaurantId },
+  });
+  if (!order) return null;
+
+  const items = await prisma.orderItem.findMany({
+    where: { orderId, restaurantId, deletedAt: null },
+    select: { quantity: true, unitPriceCents: true, taxRatePct: true },
+  });
+
+  let subtotal = 0;
+  let tax = 0;
+  for (const item of items) {
+    const line = item.unitPriceCents * item.quantity;
+    subtotal += line;
+    if (order.applyGst) tax += Math.floor(line * item.taxRatePct / 100);
   }
 
-  await prisma.orderItem.upsert({
-    where:  { id: row.id },
-    create: {
-      id:             row.id,
-      restaurantId:   row.restaurantId,
-      orderId:        row.orderId,
-      productId:      row.productId,
-      deviceId:       row.deviceId,
-      quantity:       row.quantity,
-      unitPriceCents: row.unitPriceCents,
-      notes:          row.notes,
-      createdAt:      new Date(row.createdAt),
-      updatedAt:      new Date(row.updatedAt),
-      deletedAt:      msToDate(row.deletedAt),
-      syncedAt:       new Date(),
-    },
-    update: {
-      quantity:       row.quantity,
-      notes:          row.notes,
-      updatedAt:      new Date(row.updatedAt),
-      deletedAt:      msToDate(row.deletedAt),
-      syncedAt:       new Date(),
+  const nextUpdatedAt = new Date(Math.max(Date.now(), order.updatedAt.getTime() + 1));
+  return prisma.order.update({
+    where: { id: orderId },
+    data: {
+      subtotalCents: subtotal,
+      taxCents: tax,
+      totalCents: subtotal + tax,
+      updatedAt: nextUpdatedAt,
+      syncedAt: new Date(),
     },
   });
-
-  return { id: row.id, action: "written" as const };
 }
 
-async function lwwProduct(row: z.infer<typeof ProductRow>, restaurantId: string) {
-  const existing = await prisma.product.findFirst({
-    where: { id: row.id, restaurantId },
-    select: { updatedAt: true },
-  });
-
-  if (row.updatedAt <= (existing?.updatedAt.getTime() ?? 0)) {
-    return { id: row.id, action: "skipped" as const };
-  }
-
-  await prisma.product.upsert({
-    where:  { id: row.id },
-    create: {
-      id:           row.id,
-      restaurantId: row.restaurantId,
-      categoryId:   row.categoryId,
-      name:         row.name,
-      description:  row.description,
-      priceCents:   row.priceCents,
-      taxRatePct:   row.taxRatePct,
-      isAvailable:  row.isAvailable,
-      imageUrl:     row.imageUrl,
-      createdAt:    new Date(row.createdAt),
-      updatedAt:    new Date(row.updatedAt),
-      deletedAt:    msToDate(row.deletedAt),
-    },
-    update: {
-      name:        row.name,
-      description: row.description,
-      priceCents:  row.priceCents,
-      taxRatePct:  row.taxRatePct,
-      isAvailable: row.isAvailable,
-      imageUrl:    row.imageUrl,
-      updatedAt:   new Date(row.updatedAt),
-      deletedAt:   msToDate(row.deletedAt),
-    },
-  });
-
-  return { id: row.id, action: "written" as const };
-}
-
-// ── Routes ───────────────────────────────────────────────────────────────────
+// ── Routes ──────────────────────────────────────────────────────────────────
 
 export async function syncRoutes(app: FastifyInstance) {
 
-  // POST /sync/push — device pushes dirty rows
   app.post("/push", { preHandler: requireAuth }, async (req, reply) => {
-    const body = PushSchema.safeParse(req.body);
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
-
-    const { restaurantId } = req.jwtPayload!;
-
-    // Verify device isn't pushing for wrong restaurant
-    if (body.data.restaurantId !== restaurantId) {
-      return reply.code(403).send({ error: "Restaurant mismatch" });
+    const parsed = PushSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ success: false, error: parsed.error.flatten() });
     }
 
-    const { orders, orderItems, products } = body.data;
+    const { restaurantId, role, sub: userId } = req.jwtPayload!;
+    const body = parsed.data;
 
-    // Process all in parallel batches
-    const [orderResults, itemResults, productResults] = await Promise.all([
-      Promise.all(orders.map(r => lwwOrder(r, restaurantId))),
-      Promise.all(orderItems.map(r => lwwOrderItem(r, restaurantId))),
-      Promise.all(products.map(r => lwwProduct(r, restaurantId))),
-    ]);
+    if (body.restaurantId && body.restaurantId !== restaurantId) {
+      return reply.code(403).send({ success: false, error: "Restaurant mismatch" });
+    }
 
-    const allResults = [...orderResults, ...itemResults, ...productResults];
-    const syncedIds  = allResults.filter(r => r.action === "written").map(r => r.id);
-    const conflictIds = allResults.filter(r => r.action === "skipped").map(r => r.id);
+    const synced = emptyEntityMap<string[]>(() => []);
+    const updates = emptyEntityMap<Row[]>(() => []);
+    const rejected: Rejection[] = [];
+    const touchedOrders = new Set<string>();
+    const createdOrders = new Set<string>();
 
-    // Update device last_seen_at
-    await prisma.device.upsert({
-      where:  { id: body.data.deviceId },
-      create: { id: body.data.deviceId, restaurantId, label: body.data.deviceId, lastSeenAt: new Date() },
-      update: { lastSeenAt: new Date() },
-    });
+    const reject = (entity: Entity, id: string, reason: unknown) => {
+      rejected.push({ entity, id, reason: reason instanceof Error ? reason.message : String(reason) });
+    };
 
-    // Only nudge other devices if something was actually written — a push
-    // with nothing new (e.g. an idle device's periodic sync) shouldn't
-    // trigger every other terminal to pull for no reason.
-    if (syncedIds.length > 0) {
-      broadcastToRestaurant(restaurantId, "order", body.data.deviceId);
+    // ── Products ────────────────────────────────────────────────────────────
+    for (const row of body.products) {
+      try {
+        // Menu/price changes are admin-only; STAFF sells, KITCHEN cooks.
+        if (role !== "ADMIN") throw new Error("Only admins can push menu changes");
+        if (row.categoryId && !(await ownsCategory(restaurantId, row.categoryId))) {
+          throw new Error("Category does not belong to this restaurant");
+        }
+        const existing = await prisma.product.findFirst({
+          where: { id: row.id, restaurantId },
+        });
+        if (existing && row.updatedAt <= existing.updatedAt.getTime()) {
+          updates.products.push(productOut(existing));
+          continue;
+        }
+        const data = {
+          categoryId:   row.categoryId,
+          name:         row.name,
+          description:  row.description,
+          priceCents:   row.priceCents,
+          taxRatePct:   row.taxRatePct,
+          isAvailable:  row.isAvailable,
+          imageUrl:     row.imageUrl,
+          updatedAt:    clampDate(row.updatedAt)!,
+          deletedAt:    clampDate(row.deletedAt),
+        };
+        const saved = existing
+          ? await prisma.product.update({ where: { id: existing.id }, data })
+          : await prisma.product.create({
+              data: {
+                id: row.id, restaurantId,
+                createdAt: clampDate(row.createdAt)!, ...data,
+              },
+            });
+        synced.products.push(saved.id);
+        updates.products.push(productOut(saved));
+        await audit({
+          restaurantId, userId, action: existing ? "sync.product.update" : "sync.product.create",
+          entityType: "product", entityId: saved.id,
+          after: { name: saved.name, priceCents: saved.priceCents },
+        });
+      } catch (err) { reject("products", row.id, err); }
+    }
+
+    // ── Orders ──────────────────────────────────────────────────────────────
+    for (const row of body.orders) {
+      try {
+        const existing = await prisma.order.findFirst({
+          where: { id: row.id, restaurantId },
+        });
+        const frozen = Boolean(existing && existing.status !== "OPEN");
+
+        // Validate only fields that will actually be written. A frozen order
+        // may still point at a since-deleted table/user; those values are
+        // preserved, not taken from the device.
+        if (
+          !frozen && row.tableId &&
+          (!existing || row.tableId !== existing.tableId) &&
+          !(await ownsTable(restaurantId, row.tableId))
+        ) {
+          throw new Error("Table does not belong to this restaurant");
+        }
+
+        if (!existing && role === "KITCHEN") {
+          throw new Error("Kitchen users cannot create orders");
+        }
+        if (row.deletedAt !== null && row.status !== "VOIDED") {
+          throw new Error("Deleted orders must have status VOIDED");
+        }
+        if (existing && existing.status !== row.status) {
+          // Offline devices may not bypass the shared transition graph.
+          assertTransition(role, existing.status, row.status);
+        }
+        if (existing && (existing.status === "COMPLETED" || existing.status === "VOIDED")) {
+          if (existing.status !== row.status) {
+            throw new Error(`Cannot reopen a ${existing.status} order`);
+          }
+          // Financial record is immutable: return the canonical row instead of
+          // accepting changed totals/notes from a device.
+          updates.orders.push(orderOut(existing));
+          continue;
+        }
+        if (existing && row.updatedAt <= existing.updatedAt.getTime()) {
+          updates.orders.push(orderOut(existing));
+          continue;
+        }
+
+        // A kitchen terminal may only report SENT -> READY. Any same-state
+        // row is a stale/echo push and must not rewrite notes, table, GST,
+        // or totals.
+        if (role === "KITCHEN" && existing && existing.status === row.status) {
+          updates.orders.push(orderOut(existing));
+          continue;
+        }
+
+        // Once an order leaves OPEN, only the status itself (and the void
+        // tombstone) may change. This prevents a status push from smuggling
+        // in edited notes, a different table, or a changed GST flag.
+        const orderUserId = existing
+          ? existing.userId
+          : ((await ownsUser(restaurantId, row.userId)) ? row.userId : userId);
+        // Completing an order must always stamp a payment time; reports use it.
+        const paidAt = row.status === "COMPLETED"
+          ? (frozen ? existing!.paidAt ?? new Date() : clampDate(row.paidAt) ?? new Date())
+          : (frozen ? existing!.paidAt : clampDate(row.paidAt));
+
+        const data = {
+          tableId:       frozen ? existing!.tableId : row.tableId,
+          userId:        orderUserId,
+          deviceId:      body.deviceId,
+          status:        row.status,
+          notes:         frozen ? existing!.notes : row.notes,
+          applyGst:      frozen ? existing!.applyGst : row.applyGst,
+          subtotalCents: frozen ? existing!.subtotalCents : row.subtotalCents,
+          taxCents:      frozen ? existing!.taxCents : row.taxCents,
+          totalCents:    frozen ? existing!.totalCents : row.totalCents,
+          paidAt,
+          updatedAt:     clampDate(row.updatedAt)!,
+          deletedAt:     clampDate(row.deletedAt),
+          syncedAt:      new Date(),
+        };
+        const saved = existing
+          ? await prisma.order.update({
+              where: { id: existing.id },
+              data: {
+                tableId: data.tableId, status: data.status, notes: data.notes,
+                applyGst: data.applyGst, subtotalCents: data.subtotalCents,
+                taxCents: data.taxCents, totalCents: data.totalCents,
+                paidAt: data.paidAt, updatedAt: data.updatedAt,
+                deletedAt: data.deletedAt, syncedAt: data.syncedAt,
+              },
+            })
+          : await prisma.order.create({
+              data: {
+                id: row.id, restaurantId,
+                createdAt: clampDate(row.createdAt)!, ...data,
+              },
+            });
+
+        synced.orders.push(saved.id);
+        touchedOrders.add(saved.id);
+        if (!existing) createdOrders.add(saved.id);
+        if (existing && existing.status !== saved.status) {
+          await audit({
+            restaurantId, userId, action: "sync.order.status", entityType: "order",
+            entityId: saved.id, before: { status: existing.status }, after: { status: saved.status },
+          });
+        }
+      } catch (err) { reject("orders", row.id, err); }
+    }
+
+    // ── Order items ─────────────────────────────────────────────────────────
+    for (const row of body.orderItems) {
+      try {
+        if (role === "KITCHEN") throw new Error("Kitchen users cannot push order items");
+        const order = await prisma.order.findFirst({
+          where: { id: row.orderId, restaurantId },
+          select: { status: true, updatedAt: true, deletedAt: true },
+        });
+        if (!order) {
+          throw new Error("Order does not belong to this restaurant");
+        }
+        // Once an order leaves OPEN (or is voided), only lines that predate the
+        // transition may still arrive. This lets a terminal push "add item"
+        // and "send to kitchen" in one batch without allowing post-send edits.
+        if (order.deletedAt !== null || order.status === "VOIDED" || order.status === "COMPLETED") {
+          if (!createdOrders.has(row.orderId)) {
+            throw new Error(`Order is ${order.status}; its items are frozen`);
+          }
+        }
+        if (
+          (order.deletedAt !== null || order.status !== "OPEN") &&
+          row.updatedAt > order.updatedAt.getTime()
+        ) {
+          throw new Error(`Order is ${order.status}; items can no longer be edited`);
+        }
+        const existing = await prisma.orderItem.findFirst({
+          where: { id: row.id, restaurantId },
+        });
+        if (existing && row.updatedAt <= existing.updatedAt.getTime()) {
+          updates.orderItems.push(itemOut(existing));
+          continue;
+        }
+
+        // Only new lines need the live product. Existing lines keep their
+        // historical snapshot, so editing a quantity still works after the
+        // product is deleted or marked unavailable.
+        const product = existing ? null : await prisma.product.findFirst({
+          where: { id: row.productId, restaurantId, deletedAt: null },
+        });
+        if (!existing && !product) {
+          throw new Error("Product does not belong to this restaurant");
+        }
+
+        // New lines take price/tax/name from the server's product record.
+        // Existing lines keep their historical snapshot.
+        const data = {
+          quantity:       row.quantity,
+          notes:          row.notes,
+          updatedAt:      clampDate(row.updatedAt)!,
+          deletedAt:      clampDate(row.deletedAt),
+          syncedAt:       new Date(),
+        };
+        const saved = existing
+          ? await prisma.orderItem.update({ where: { id: existing.id }, data })
+          : await prisma.orderItem.create({
+              data: {
+                id: row.id, restaurantId,
+                orderId: row.orderId, productId: row.productId,
+                deviceId: body.deviceId,
+                quantity: row.quantity,
+                unitPriceCents: product!.priceCents,
+                productName: product!.name,
+                taxRatePct: product!.taxRatePct,
+                notes: row.notes,
+                createdAt: clampDate(row.createdAt)!,
+                updatedAt: clampDate(row.updatedAt)!,
+                deletedAt: clampDate(row.deletedAt),
+                syncedAt: new Date(),
+              },
+            });
+        synced.orderItems.push(saved.id);
+        updates.orderItems.push(itemOut(saved));
+        touchedOrders.add(row.orderId);
+      } catch (err) { reject("orderItems", row.id, err); }
+    }
+
+    // ── Canonical totals ────────────────────────────────────────────────────
+    for (const orderId of touchedOrders) {
+      try {
+        const canonical = await recalcOrder(orderId, restaurantId);
+        if (canonical) updates.orders.push(orderOut(canonical));
+      } catch (err) {
+        reject("orders", orderId, err);
+      }
+    }
+
+    // Device registry (scoped; never move a device to another tenant).
+    const existingDevice = await prisma.device.findUnique({ where: { id: body.deviceId } });
+    if (!existingDevice) {
+      await prisma.device.create({
+        data: {
+          id: body.deviceId, restaurantId,
+          label: body.deviceId, lastSeenAt: new Date(),
+        },
+      }).catch(() => {});
+    } else if (existingDevice.restaurantId === restaurantId) {
+      await prisma.device.update({
+        where: { id: body.deviceId },
+        data: { lastSeenAt: new Date() },
+      }).catch(() => {});
+    }
+
+    if (synced.orders.length || synced.orderItems.length || synced.products.length) {
+      broadcastToRestaurant(restaurantId, "order", body.deviceId);
     }
 
     return reply.send({
       success: true,
-      data: { syncedIds, conflictIds, serverTs: Date.now() },
+      data: {
+        synced,
+        updates,
+        rejected,
+        serverTs: Date.now(),
+      },
     });
   });
 
-  // GET /sync/pull?since=<unix_ms>&restaurantId=<id>
-  // Returns all rows modified after `since` for this restaurant
+  // GET /sync/pull?cursors=<json>&limit=500
   app.get("/pull", { preHandler: requireAuth }, async (req, reply) => {
-    const query = req.query as Record<string, string>;
-    const since = Number(query.since ?? 0);
     const { restaurantId } = req.jwtPayload!;
+    const query = req.query as Record<string, string>;
 
-    if (isNaN(since)) return reply.code(400).send({ error: "Invalid since" });
+    let rawCursors: unknown = {};
+    if (query.cursors) {
+      try { rawCursors = JSON.parse(query.cursors); }
+      catch { return reply.code(400).send({ success: false, error: "Invalid cursors JSON" }); }
+    }
+    const parsedCursors = CursorsSchema.safeParse(rawCursors);
+    if (!parsedCursors.success) {
+      return reply.code(400).send({ success: false, error: parsedCursors.error.flatten() });
+    }
+    const limit = Math.min(Math.max(Number(query.limit ?? 500) || 500, 1), 1000);
+    const cursors = parsedCursors.data;
 
-    const sinceDate = new Date(since);
+    // Optional filter lets a device pull reference tables first (users/menu/
+    // tables), then transactional rows, so SQLite foreign keys are always
+    // satisfiable when a page is applied.
+    const requested = query.entities
+      ? new Set(query.entities.split(",").map((e) => e.trim()).filter(Boolean))
+      : null;
+    const wants = (entity: Entity) => requested === null || requested.has(entity);
 
-    const [orders, orderItems, products, categories, tables] = await Promise.all([
-      prisma.order.findMany({
-        where:   { restaurantId, updatedAt: { gt: sinceDate } },
-        include: { items: { where: { updatedAt: { gt: sinceDate } } } },
-        orderBy: { updatedAt: "asc" },
-        take:    500,
-      }),
-      prisma.orderItem.findMany({
-        where:   { restaurantId, updatedAt: { gt: sinceDate } },
-        orderBy: { updatedAt: "asc" },
-        take:    1000,
-      }),
-      prisma.product.findMany({
-        where:   { restaurantId, updatedAt: { gt: sinceDate } },
-        orderBy: { updatedAt: "asc" },
-        take:    200,
-      }),
-      prisma.category.findMany({
-        where:   { restaurantId, updatedAt: { gt: sinceDate } },
-        orderBy: { updatedAt: "asc" },
-      }),
-      prisma.restaurantTable.findMany({
-        where:   { restaurantId, updatedAt: { gt: sinceDate } },
-        orderBy: { updatedAt: "asc" },
-      }),
+    const cursorFor = (entity: Entity): Cursor =>
+      cursors[entity] ?? { updatedAt: 0, id: "" };
+
+    const emptyPage = (entity: Entity) => ({
+      rows: [] as Row[],
+      next: { ...cursorFor(entity), hasMore: false },
+    });
+    const pageFor = (entity: Entity, model: any) =>
+      wants(entity) ? page(model, restaurantId, cursorFor(entity), limit) : Promise.resolve(emptyPage(entity));
+
+    const [
+      users, categories, products, tables, orders, orderItems,
+    ] = await Promise.all([
+      pageFor("users", prisma.user),
+      pageFor("categories", prisma.category),
+      pageFor("products", prisma.product),
+      pageFor("tables", prisma.restaurantTable),
+      pageFor("orders", prisma.order),
+      pageFor("orderItems", prisma.orderItem),
     ]);
 
     return reply.send({
       success: true,
       data: {
-        orders,
-        orderItems,
-        products,
-        categories,
-        tables,
+        changes: {
+          ...(wants("users")      ? { users:      users.rows.map(userOut) }      : {}),
+          ...(wants("categories") ? { categories: categories.rows.map(categoryOut) } : {}),
+          ...(wants("products")   ? { products:   products.rows.map(productOut) }   : {}),
+          ...(wants("tables")     ? { tables:     tables.rows.map(tableOut) }       : {}),
+          ...(wants("orders")     ? { orders:     orders.rows.map(orderOut) }       : {}),
+          ...(wants("orderItems") ? { orderItems: orderItems.rows.map(itemOut) }    : {}),
+        },
+        next: {
+          ...(wants("users")      ? { users:      users.next }      : {}),
+          ...(wants("categories") ? { categories: categories.next } : {}),
+          ...(wants("products")   ? { products:   products.next }   : {}),
+          ...(wants("tables")     ? { tables:     tables.next }     : {}),
+          ...(wants("orders")     ? { orders:     orders.next }     : {}),
+          ...(wants("orderItems") ? { orderItems: orderItems.next } : {}),
+        },
+        serverTs: Date.now(),
+      },
+    });
+  });
+
+  // GET /sync/bootstrap — first-run import. ADMIN also receives password
+  // hashes so a provisioned terminal can authenticate staff while offline.
+  app.get("/bootstrap", { preHandler: requireAuth }, async (req, reply) => {
+    const { restaurantId, role } = req.jwtPayload!;
+
+    const [restaurant, users, categories, products, tables, orders, orderItems] =
+      await Promise.all([
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, deletedAt: null },
+          select: { id: true, name: true, timezone: true, currency: true },
+        }),
+        // Reference rows include soft-deleted records: open orders/items can
+        // still point at a deleted user, table, category, or product, and
+        // SQLite foreign keys must be satisfiable when bootstrap is applied.
+        prisma.user.findMany({ where: { restaurantId } }),
+        prisma.category.findMany({ where: { restaurantId } }),
+        prisma.product.findMany({ where: { restaurantId } }),
+        prisma.restaurantTable.findMany({ where: { restaurantId } }),
+        prisma.order.findMany({
+          where: { restaurantId, deletedAt: null, status: { notIn: ["COMPLETED", "VOIDED"] } },
+        }),
+        prisma.orderItem.findMany({
+          where: {
+            restaurantId,
+            deletedAt: null,
+            order: { deletedAt: null, status: { notIn: ["COMPLETED", "VOIDED"] } },
+          },
+        }),
+      ]);
+
+    if (!restaurant) throw new HttpError(404, "Restaurant not found");
+
+    return reply.send({
+      success: true,
+      data: {
+        restaurant,
+        users: users.map(u => role === "ADMIN" ? userBootstrapOut(u) : userOut(u)),
+        categories: categories.map(categoryOut),
+        products: products.map(productOut),
+        tables: tables.map(tableOut),
+        orders: orders.map(orderOut),
+        orderItems: orderItems.map(itemOut),
         serverTs: Date.now(),
       },
     });

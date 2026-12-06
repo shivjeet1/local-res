@@ -1,6 +1,8 @@
 // src-tauri/src/commands/export.rs
+use crate::auth_state::AuthState;
 use crate::db::DbPool;
 use crate::error::ApiResponse;
+use crate::models::user::UserRole;
 use rusqlite::params;
 use std::path::PathBuf;
 use tauri::State;
@@ -16,11 +18,34 @@ pub struct ExportOrdersPayload {
     pub output_dir:    String,
 }
 
+/// Escape a CSV cell and neutralise spreadsheet formula injection.
+fn csv_cell(value: &str) -> String {
+    let dangerous = matches!(
+        value.chars().next(),
+        Some('=') | Some('+') | Some('-') | Some('@') | Some('\t') | Some('\r')
+    );
+    let value = if dangerous { format!("'{value}") } else { value.to_string() };
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
+}
+
 #[tauri::command]
 pub async fn export_orders_csv(
     payload: ExportOrdersPayload,
+    auth: State<'_, AuthState>,
     pool: State<'_, DbPool>,
 ) -> Res<String> {
+    let session = auth.get().ok_or_else(|| "Not logged in".to_string())?;
+    if !matches!(session.user.role, UserRole::Admin) {
+        return Ok(ApiResponse::err("Only an admin can export orders"));
+    }
+    let restaurant_id = session.restaurant_id;
+    if !payload.restaurant_id.is_empty() && payload.restaurant_id != restaurant_id {
+        return Ok(ApiResponse::err("Export is scoped to the signed-in restaurant"));
+    }
     let pool = pool.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = pool.get().map_err(|e| e.to_string())?;
@@ -39,7 +64,7 @@ pub async fn export_orders_csv(
         ).map_err(|e| e.to_string())?;
 
         let rows = stmt.query_map(
-            params![payload.restaurant_id, payload.from_ts, payload.to_ts],
+            params![restaurant_id, payload.from_ts, payload.to_ts],
             |r| Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -61,11 +86,11 @@ pub async fn export_orders_csv(
                 row.map_err(|e| e.to_string())?;
             csv.push_str(&format!(
                 "{},{},{},{},{:.2},{:.2},{:.2},{}\n",
-                id, ts, status, items,
+                csv_cell(&id), ts, csv_cell(&status), items,
                 sub   as f64 / 100.0,
                 tax   as f64 / 100.0,
                 total as f64 / 100.0,
-                device,
+                csv_cell(&device),
             ));
             count += 1;
         }

@@ -1,6 +1,7 @@
 // src-tauri/src/models/order.rs
 
 use serde::{Deserialize, Serialize};
+use crate::models::user::UserRole;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -41,6 +42,48 @@ impl TryFrom<String> for OrderStatus {
     }
 }
 
+impl OrderStatus {
+    /// Mirrors backend/src/domain/orders.ts. The local terminal must enforce
+    /// the same graph so an offline device cannot create an illegal state.
+    pub fn can_transition(&self, role: &UserRole, to: &OrderStatus) -> bool {
+        if self == to { return true; }
+
+        match (self, to) {
+            (OrderStatus::Open, OrderStatus::SentToKitchen) =>
+                matches!(role, UserRole::Admin | UserRole::Staff),
+            (OrderStatus::Open, OrderStatus::Voided) =>
+                matches!(role, UserRole::Admin),
+
+            (OrderStatus::SentToKitchen, OrderStatus::Ready) =>
+                matches!(role, UserRole::Admin | UserRole::Kitchen),
+            (OrderStatus::SentToKitchen, OrderStatus::Voided) =>
+                matches!(role, UserRole::Admin),
+
+            (OrderStatus::Ready, OrderStatus::Delivered) |
+            (OrderStatus::Ready, OrderStatus::Completed) =>
+                matches!(role, UserRole::Admin | UserRole::Staff),
+            (OrderStatus::Ready, OrderStatus::Voided) =>
+                matches!(role, UserRole::Admin),
+
+            (OrderStatus::Delivered, OrderStatus::Completed) =>
+                matches!(role, UserRole::Admin | UserRole::Staff),
+            (OrderStatus::Delivered, OrderStatus::Voided) =>
+                matches!(role, UserRole::Admin),
+
+            _ => false,
+        }
+    }
+
+    pub fn is_editable(&self, role: &UserRole) -> bool {
+        !matches!(role, UserRole::Kitchen) && self == &OrderStatus::Open
+    }
+
+    #[allow(dead_code)] // kept for reporting/refund flows
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, OrderStatus::Completed | OrderStatus::Voided)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
@@ -73,6 +116,8 @@ pub struct OrderItem {
     pub device_id:        String,
     pub quantity:         i32,
     pub unit_price_cents: i64,
+    pub product_name:     String,
+    pub tax_rate_pct:     f64,
     pub notes:            Option<String>,
     pub created_at:       i64,
     pub updated_at:       i64,
@@ -103,4 +148,20 @@ pub struct AddItemPayload {
 pub struct UpdateOrderStatusPayload {
     pub order_id: String,
     pub status:   OrderStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOrderItemPayload {
+    pub order_id: String,
+    pub item_id:  String,
+    pub quantity: i32,
+    pub notes:    Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOrderNotesPayload {
+    pub order_id: String,
+    pub notes:    Option<String>,
 }

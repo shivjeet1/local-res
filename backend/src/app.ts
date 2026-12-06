@@ -3,33 +3,36 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import websocket from "@fastify/websocket";
-import { authRoutes }    from "./routes/auth.js";
-import { menuRoutes }    from "./routes/menu.js";
-import { orderRoutes }   from "./routes/orders.js";
-import { syncRoutes }    from "./routes/sync.js";
-import { adminRoutes }   from "./routes/admin.js";
-import { rpcRoutes }     from "./routes/rpc.js";
+import { pathToFileURL } from "node:url";
+import { authRoutes }     from "./routes/auth.js";
+import { menuRoutes }     from "./routes/menu.js";
+import { orderRoutes }    from "./routes/orders.js";
+import { syncRoutes }     from "./routes/sync.js";
+import { adminRoutes }    from "./routes/admin.js";
+import { rpcRoutes }      from "./routes/rpc.js";
 import { realtimeRoutes } from "./routes/realtime.js";
-import { tenantContext } from "./prisma/client.js";
+import { getConfig, isOriginAllowed } from "./config.js";
 
 export async function buildApp() {
-  const app = Fastify({ logger: process.env.NODE_ENV !== "test" });
+  const config = getConfig(); // fail fast on missing/weak JWT_SECRET
 
-  app.addHook("onRequest", (req, reply, done) => {
-    tenantContext.enterWith({ restaurantId: undefined });
-    done();
+  const app = Fastify({
+    logger: process.env.NODE_ENV !== "test",
+    bodyLimit: 4 * 1024 * 1024, // sync batches can be large
   });
 
   // ── Plugins ──────────────────────────────────────────────────────────────
 
   await app.register(cors, {
-    // Desktop app uses Tauri custom protocol — CORS still required for dev
-    origin: true,
+    origin: (origin, cb) => {
+      if (isOriginAllowed(origin)) cb(null, true);
+      else cb(new Error("Origin not allowed"), false);
+    },
     credentials: true,
   });
 
   await app.register(rateLimit, {
-    max: 200,
+    max: 600,
     timeWindow: "1 minute",
   });
 
@@ -51,19 +54,38 @@ export async function buildApp() {
 
   // ── Global error handler ─────────────────────────────────────────────────
 
-  app.setErrorHandler((err, _req, reply) => {
+  app.setErrorHandler((err, req, reply) => {
     const code = err.statusCode ?? 500;
+    if (code >= 500) req.log.error(err);
     reply.code(code).send({
       success: false,
-      error: code === 500 ? "Internal server error" : err.message,
+      error: code >= 500 ? "Internal server error" : err.message,
     });
   });
 
-  return app;
+  return { app, config };
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────
 
-const app = await buildApp();
-await app.listen({ port: Number(process.env.PORT ?? 4000), host: "0.0.0.0" });
-console.log(`🔥 POS API running on :${process.env.PORT ?? 4000}`);
+async function main() {
+  const { app, config } = await buildApp();
+  await app.listen({ port: config.port, host: "0.0.0.0" });
+  console.log(`🔥 POS API running on :${config.port}`);
+
+  // Cross-replica realtime fan-out. Optional: a single-replica/dev setup keeps
+  // working even if the listener cannot be established.
+  try {
+    const { startRealtimeBridge } = await import("./realtime.js");
+    await startRealtimeBridge();
+  } catch (err) {
+    app.log.warn({ err }, "realtime bridge unavailable; local-only broadcasts");
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

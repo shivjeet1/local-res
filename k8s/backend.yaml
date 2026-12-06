@@ -3,6 +3,7 @@ kind: Deployment
 metadata:
   name: backend
 spec:
+  replicas: 1
   selector:
     matchLabels:
       app: backend
@@ -14,9 +15,7 @@ spec:
       containers:
         - name: backend
           image: local-res-backend:latest
-          imagePullPolicy: Never
-          command: ["sh", "-c"]
-          args: ["cd backend && npx prisma migrate deploy && node dist/prisma/seed.js || true && node dist/app.js"]
+          imagePullPolicy: IfNotPresent
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -30,8 +29,21 @@ spec:
                   key: JWT_SECRET
             - name: PORT
               value: "4000"
+            - name: ALLOWED_ORIGINS
+              value: "http://localhost:3000,http://ui:3000,tauri://localhost,http://tauri.localhost"
           ports:
             - containerPort: 4000
+          readinessProbe:
+            httpGet: { path: /health, port: 4000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 4000 }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 768Mi }
 ---
 apiVersion: v1
 kind: Service

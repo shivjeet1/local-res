@@ -58,6 +58,7 @@ impl<T: Serialize> ApiResponse<T> {
         Self { success: true, data: Some(data), error: None, meta: None }
     }
 
+    #[allow(dead_code)] // used by paged list endpoints as they are added
     pub fn ok_paged(data: T, total: i64) -> Self {
         Self {
             success: true,

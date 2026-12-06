@@ -3,6 +3,7 @@ kind: Deployment
 metadata:
   name: ui
 spec:
+  replicas: 1
   selector:
     matchLabels:
       app: ui
@@ -14,12 +15,20 @@ spec:
       containers:
         - name: ui
           image: local-res-ui:latest
-          imagePullPolicy: Never
-          env:
-            - name: NEXT_PUBLIC_API_URL
-              value: "http://localhost:4000"
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /, port: 3000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /, port: 3000 }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 768Mi }
 ---
 apiVersion: v1
 kind: Service

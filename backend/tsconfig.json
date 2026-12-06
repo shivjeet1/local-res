@@ -12,10 +12,7 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck":    true,
     "declaration":     true,
-    "sourceMap":       true,
-    "paths": {
-      "@local-res/shared": ["../packages/shared/src/index.js", "../packages/shared/src/index.ts"]
-    }
+    "sourceMap":       true
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]

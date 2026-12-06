@@ -73,16 +73,20 @@ export function useLoginMutation() {
   const setRestaurant = usePosStore((s) => s.setRestaurant);
   const setJwt        = usePosStore((s) => s.setJwt);
   const deviceId      = usePosStore((s) => s.deviceId);
+  const setDeviceId   = usePosStore((s) => s.setDeviceId);
 
   return useMutation({
     mutationFn: ({ email, password }: { email: string; password: string }) =>
       ipc.authUser(email, password),
-    onSuccess: ({ user, token }) => {
+    onSuccess: ({ user, token, deviceId: terminalId }) => {
       setUser(user);
       setRestaurant(user.restaurantId);
       setJwt(token);
+      // Rust persists one device id per installation. Adopt it so orders and
+      // the sync ticker agree on the same terminal identity.
+      if (terminalId) setDeviceId(terminalId);
       qc.setQueryData(QK.currentUser(), user);
-      if (token) connectRealtime(token, deviceId);
+      if (token) connectRealtime(token, terminalId ?? deviceId);
       toast.success(`Welcome back, ${user.email}`);
     },
     onError: (err: any) => {
@@ -216,6 +220,36 @@ export function useAddItemMutation() {
   });
 }
 
+export function useUpdateItemMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: { orderId: string; itemId: string; quantity: number; notes?: string | null }) =>
+      ipc.updateOrderItem(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to update item"),
+  });
+}
+
+export function useUpdateOrderNotesMutation() {
+  const qc           = useQueryClient();
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
+
+  return useMutation({
+    mutationFn: (payload: { orderId: string; notes: string | null }) =>
+      ipc.updateOrderNotes(payload),
+    onSuccess: (order) => {
+      qc.setQueryData(QK.order(order.id), order);
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+    },
+    onError: (err: any) => toast.error(err.message || "Failed to update notes"),
+  });
+}
+
 export function useRemoveItemMutation() {
   const qc           = useQueryClient();
   const restaurantId = usePosStore((s) => s.restaurantId ?? "");
@@ -277,21 +311,31 @@ export function useVoidOrderMutation() {
 }
 
 export function useSyncMutation() {
-  const { restaurantId, deviceId, jwt } = usePosStore((s) => ({
-    restaurantId: s.restaurantId ?? "",
-    deviceId:     s.deviceId,
-    jwt:          s.jwt ?? "",
-  }));
+  const restaurantId = usePosStore((s) => s.restaurantId ?? "");
   const qc = useQueryClient();
 
   return useMutation({
-    mutationFn: () => ipc.triggerSync(restaurantId, deviceId, jwt),
-    onSuccess: () => {
+    mutationFn: () => ipc.triggerSync(),
+    onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: QK.menu(restaurantId) });
       qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
-      toast.success("Sync completed");
+      qc.invalidateQueries({ queryKey: ["syncStatus"] });
+      toast.success(
+        `Sync complete · ${result.pushed} pushed, ${result.pulled} pulled`,
+      );
     },
     onError: (err: any) => toast.error(err.message || "Sync failed")
+  });
+}
+
+export function useSyncStatus() {
+  const jwt = usePosStore((s) => s.jwt);
+  return useQuery({
+    queryKey: ["syncStatus"],
+    queryFn:  () => ipc.getSyncStatus(),
+    enabled:  !!jwt,
+    refetchInterval: 10_000,
+    retry: false,
   });
 }
 
@@ -339,19 +383,10 @@ export function useDeleteUserMutation() {
 
 export function useCreateUserMutation() {
   const qc = useQueryClient();
-  const { jwt } = usePosStore();
+  const jwt = usePosStore((s) => s.jwt ?? "");
   
   return useMutation({
-    mutationFn: async (payload: any) => {
-      const res = await fetch(`${typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window) ? `${window.location.protocol}//${window.location.hostname}:4000` : (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000")}/admin/users`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${jwt}` },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "Failed to create user");
-      return data.data;
-    },
+    mutationFn: (payload: any) => ipc.createAdminUser(payload, jwt),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin", "users"] });
       toast.success("User created successfully");

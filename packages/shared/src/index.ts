@@ -14,6 +14,7 @@ export type OrderStatus =
 export interface OrderItem {
   id: string; restaurantId: string; orderId: string; productId: string;
   deviceId: string; quantity: number; unitPriceCents: number;
+  productName?: string; taxRatePct?: number;
   notes: string | null; createdAt: number; updatedAt: number;
   deletedAt: number | null; syncedAt: number | null;
 }

@@ -80,12 +80,12 @@ pub fn create_product(
     get_product(conn, &id)
 }
 
-pub fn delete_product(conn: &Connection, id: &str) -> Result<(), PosError> {
+pub fn delete_product(conn: &Connection, restaurant_id: &str, id: &str) -> Result<(), PosError> {
     let now = now_ms();
     let rows = conn.execute(
         "UPDATE products SET deleted_at = ?1, updated_at = ?1, _synced = 0
-         WHERE id = ?2 AND deleted_at IS NULL",
-        params![now, id],
+         WHERE id = ?2 AND restaurant_id = ?3 AND deleted_at IS NULL",
+        params![now, id, restaurant_id],
     )?;
     if rows == 0 { return Err(PosError::NotFound(format!("Product {id}"))); }
     Ok(())

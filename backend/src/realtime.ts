@@ -1,26 +1,23 @@
 // src/realtime.ts
 //
-// Step 4 of the multi-device fix: a push channel so other terminals pull
-// immediately instead of waiting on their own 30s timer.
+// A tiny notify-only push channel. Sockets never carry order data; they only
+// tell each device "something changed for your restaurant, pull now".
 //
-// This is intentionally a thin notify-only layer — it does NOT carry the
-// actual order/menu data over the socket. A connected device just receives
-// "something changed for your restaurant, go pull now" and is expected to
-// call /sync/pull (Tauri) or invalidate its query cache (browser dev mode).
-// Keeping the payload tiny means we don't have to worry about the socket
-// being a second source of truth that can drift from SQLite/Postgres — it's
-// purely a low-latency nudge on top of the existing pull-based sync engine.
+// Fan-out uses Postgres LISTEN/NOTIFY so it works with multiple backend
+// replicas. A single process also keeps a local client map, so the common
+// single-replica case does not depend on the bridge being up.
 
 import type { WebSocket } from "ws";
+import { randomUUID } from "node:crypto";
+import { Client } from "pg";
 
 export type RealtimeEventType = "order" | "order_ready" | "menu";
 
 export interface RealtimeMessage {
   type:          RealtimeEventType;
   restaurantId:  string;
-  // The device that caused the change, if any — included so a device can
-  // skip redundant self-triggered pulls if it wants to (not required).
   originDeviceId?: string;
+  originNode:    string;
   ts:            number;
 }
 
@@ -29,13 +26,15 @@ interface ConnectedClient {
   deviceId: string;
 }
 
-// restaurantId -> connected clients for that restaurant
+const NODE_ID = randomUUID();
+const CHANNEL = "pos_realtime";
+
 const restaurantClients = new Map<string, Set<ConnectedClient>>();
 
 export function registerClient(
   restaurantId: string,
   deviceId: string,
-  socket: WebSocket
+  socket: WebSocket,
 ): () => void {
   const client: ConnectedClient = { socket, deviceId };
   if (!restaurantClients.has(restaurantId)) {
@@ -43,13 +42,38 @@ export function registerClient(
   }
   restaurantClients.get(restaurantId)!.add(client);
 
-  // Returns an unregister function for the caller's close handler.
   return () => {
     const set = restaurantClients.get(restaurantId);
     if (!set) return;
     set.delete(client);
     if (set.size === 0) restaurantClients.delete(restaurantId);
   };
+}
+
+function broadcastLocal(message: RealtimeMessage): number {
+  const set = restaurantClients.get(message.restaurantId);
+  if (!set || set.size === 0) return 0;
+
+  const payload = JSON.stringify(message);
+  let sent = 0;
+  for (const client of set) {
+    if (client.socket.readyState === 1) {
+      client.socket.send(payload);
+      sent++;
+    }
+  }
+  return sent;
+}
+
+let notifyClient: Client | null = null;
+let bridgeClient: Client | null = null;
+let bridgeStarted = false;
+
+function databaseUrl(): string | null {
+  const raw = process.env.DATABASE_URL;
+  if (!raw) return null;
+  // pg does not understand Prisma's ?schema=public parameter.
+  return raw.split("?")[0] ?? raw;
 }
 
 /**
@@ -59,29 +83,66 @@ export function registerClient(
 export function broadcastToRestaurant(
   restaurantId: string,
   type: RealtimeEventType,
-  originDeviceId?: string
+  originDeviceId?: string,
 ): number {
-  const set = restaurantClients.get(restaurantId);
-  if (!set || set.size === 0) return 0;
-
   const message: RealtimeMessage = {
     type,
     restaurantId,
     originDeviceId,
+    originNode: NODE_ID,
     ts: Date.now(),
   };
-  const payload = JSON.stringify(message);
 
-  let sent = 0;
-  for (const client of set) {
-    // readyState 1 === OPEN. Stale/closing sockets are skipped rather than
-    // throwing — connection cleanup happens via the route's close handler.
-    if (client.socket.readyState === 1) {
-      client.socket.send(payload);
-      sent++;
-    }
+  const local = broadcastLocal(message);
+
+  if (notifyClient) {
+    notifyClient
+      .query("SELECT pg_notify($1, $2)", [CHANNEL, JSON.stringify(message)])
+      .catch(() => { /* local delivery already happened */ });
   }
-  return sent;
+
+  return local;
+}
+
+/**
+ * Start listening for events from other backend replicas. Optional: failure
+ * logs and leaves local-only delivery intact.
+ */
+export async function startRealtimeBridge(): Promise<void> {
+  if (bridgeStarted) return;
+  const url = databaseUrl();
+  if (!url) return;
+  bridgeStarted = true;
+
+  const connect = async () => {
+    const client = new Client({ connectionString: url });
+    client.on("error", () => {
+      client.end().catch(() => {});
+      bridgeClient = null;
+      setTimeout(connect, 2_000).unref?.();
+    });
+    client.on("notification", (msg) => {
+      if (!msg.payload) return;
+      try {
+        const parsed = JSON.parse(msg.payload) as RealtimeMessage;
+        if (parsed.originNode === NODE_ID) return; // already delivered locally
+        if (parsed.restaurantId) broadcastLocal(parsed);
+      } catch {
+        // Ignore malformed notifications.
+      }
+    });
+    await client.connect();
+    await client.query(`LISTEN ${CHANNEL}`);
+    bridgeClient = client;
+  };
+
+  try {
+    await connect();
+    notifyClient = bridgeClient;
+  } catch (err) {
+    bridgeStarted = false;
+    throw err;
+  }
 }
 
 /** Test/debug helper — number of connections currently tracked for a restaurant. */

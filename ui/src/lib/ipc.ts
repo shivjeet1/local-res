@@ -6,6 +6,34 @@ import { usePosStore } from "./store";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+/**
+ * One API base resolution for every browser call. Precedence:
+ *  1. window.__POS_API_URL__ (runtime-config.js / container mount)
+ *  2. localStorage.pos_api_url (per-terminal override)
+ *  3. NEXT_PUBLIC_API_URL (build-time)
+ *  4. Tauri -> localhost:4000
+ *  5. browser -> same host, port 4000 (LAN dev)
+ */
+export function getApiBase(): string {
+  if (typeof window === "undefined") {
+    return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+  }
+  try {
+    const runtime = (window as any).__POS_API_URL__ as string | undefined;
+    const stored = window.localStorage.getItem("pos_api_url") ?? "";
+    const configured = (runtime || stored || process.env.NEXT_PUBLIC_API_URL || "").trim();
+    if (configured) return configured.replace(/\/+$/, "");
+  } catch {
+    // localStorage can throw in private mode; fall through.
+  }
+  if (isTauri) return "http://localhost:4000";
+  return `${window.location.protocol}//${window.location.hostname}:4000`;
+}
+
+export function isTauriApp(): boolean {
+  return isTauri;
+}
+
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauri) {
     const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
@@ -19,7 +47,7 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
     let data;
     switch (command) {
       case "auth_user": 
-        const res = await fetch(`${HTTP_BASE}/auth/login`, {
+        const res = await fetch(`${getApiBase()}/auth/login`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(args?.payload)
@@ -28,6 +56,13 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
         if (!res.ok || !body.success) throw new Error(body.error || "Login failed");
         data = body.data;
         break;
+      case "refresh_session": {
+        const refreshed = await apiFetch<{ token: string }>(
+          "/auth/refresh", jwt!, { method: "POST" },
+        );
+        data = refreshed.token;
+        break;
+      }
       case "fetch_menu": 
         data = await apiFetch("/menu", jwt!); break;
       case "fetch_tables": 
@@ -42,6 +77,8 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
         data = await apiFetch(`/orders/${args?.id}`, jwt!); break;
       case "save_order_locally":
       case "add_order_item":
+      case "update_order_item":
+      case "update_order_notes":
       case "remove_order_item":
       case "toggle_order_gst":
       case "update_order_status":
@@ -50,6 +87,11 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
         data = await apiFetch(`/orders/${args?.orderId}`, jwt!, { method: "DELETE" }); break;
       case "trigger_sync": 
         data = { pushed: 0, pulled: 0 }; break;
+      case "get_sync_status":
+        data = {
+          syncing: false, lastAttemptAt: Date.now(), lastSuccessAt: Date.now(),
+          lastError: null, lastPushed: 0, lastPulled: 0, lastRejected: 0,
+        }; break;
       case "get_current_user":
         data = usePosStore.getState().user; if (!data) throw new Error("Not logged in"); break;
       case "logout":
@@ -78,9 +120,19 @@ export interface CreateProductPayload {
   priceCents: number; taxRatePct?: number; imageUrl?: string;
 }
 
-export interface SyncResult { pushed: number; pulled: number; }
+export interface SyncResult { pushed: number; pulled: number; rejected?: number; }
 
-export interface AuthResult { user: User; token: string | null; }
+export interface SyncStatus {
+  syncing:         boolean;
+  lastAttemptAt:   number | null;
+  lastSuccessAt:   number | null;
+  lastError:       string | null;
+  lastPushed:      number;
+  lastPulled:      number;
+  lastRejected:    number;
+}
+
+export interface AuthResult { user: User; token: string | null; deviceId?: string; }
 
 // ── ApiResponse envelope ──────────────────────────────────────────────────────
 
@@ -91,10 +143,11 @@ interface ApiResponse<T> {
 
 async function cmd<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const res = await invoke<ApiResponse<T>>(command, args ?? {});
-  if (!res.success || res.data === null) {
-    throw new Error(res.error ?? `Command '${command}' returned no data`);
+  if (!res.success) {
+    throw new Error(res.error ?? `Command '${command}' failed`);
   }
-  return res.data;
+  // Commands such as logout/void_order legitimately return no payload.
+  return (res.data ?? undefined) as T;
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -102,6 +155,7 @@ async function cmd<T>(command: string, args?: Record<string, unknown>): Promise<
 export const authUser       = (email: string, password: string) =>
   cmd<AuthResult>("auth_user", { payload: { email, password } });
 export const getCurrentUser = () => cmd<User>("get_current_user");
+export const refreshSession = () => cmd<string>("refresh_session");
 export const logout         = () => cmd<void>("logout");
 
 export const fetchMenu      = (restaurantId: string) =>
@@ -125,6 +179,12 @@ export const addOrderItem   = (
   restaurantId: string, deviceId: string,
   payload: { orderId: string; productId: string; quantity: number; notes?: string }
 ) => cmd<Order>("add_order_item", { restaurantId, deviceId, payload });
+export const updateOrderItem = (
+  payload: { orderId: string; itemId: string; quantity: number; notes?: string | null }
+) => cmd<Order>("update_order_item", { payload });
+export const updateOrderNotes = (
+  payload: { orderId: string; notes: string | null }
+) => cmd<Order>("update_order_notes", { payload });
 export const removeOrderItem = (orderId: string, itemId: string) =>
   cmd<Order>("remove_order_item", { orderId, itemId });
 export const updateOrderStatus = (orderId: string, status: OrderStatus) =>
@@ -132,8 +192,8 @@ export const updateOrderStatus = (orderId: string, status: OrderStatus) =>
 export const toggleOrderGst = (orderId: string, applyGst: boolean) =>
   cmd<Order>("toggle_order_gst", { payload: { orderId, applyGst } });
 export const voidOrder      = (orderId: string) => cmd<void>("void_order", { orderId });
-export const triggerSync    = (restaurantId: string, deviceId: string, jwt: string) =>
-  cmd<SyncResult>("trigger_sync", { restaurantId, deviceId, jwt });
+export const triggerSync    = () => cmd<SyncResult>("trigger_sync", {});
+export const getSyncStatus  = () => cmd<SyncStatus>("get_sync_status");
 
 export const centsToDisplay = (cents: number, currency = "₹"): string =>
   `${currency}${(cents / 100).toFixed(2)}`;
@@ -162,10 +222,6 @@ export interface AdminUser {
 // aggregated reports across all devices' synced data). The JWT from the store
 // is passed as a Bearer token.
 
-const HTTP_BASE = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window) 
-  ? `${window.location.protocol}//${window.location.hostname}:4000` 
-  : (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000");
-
 async function apiFetch<T>(path: string, jwt: string, init?: RequestInit): Promise<T> {
   // In dev/browser mode with no real backend, compute mock results from
   // the shared MOCK_STATE so the admin dashboard reflects actual test orders.
@@ -173,7 +229,7 @@ async function apiFetch<T>(path: string, jwt: string, init?: RequestInit): Promi
     return devMockHttp<T>(path, init?.method ?? "GET");
   }
 
-  const res = await fetch(`${HTTP_BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -181,6 +237,12 @@ async function apiFetch<T>(path: string, jwt: string, init?: RequestInit): Promi
       ...init?.headers,
     },
   });
+  if (res.status === 401) {
+    // Token expired or the user was disabled. Clear the local session so the
+    // layout can redirect to login instead of showing endless 401 toasts.
+    try { usePosStore.getState().clearSession(); } catch { /* noop */ }
+    throw new Error("Session expired; please sign in again");
+  }
   const body = await res.json() as ApiResponse<T>;
   if (!res.ok || !body.success || body.data === null) {
     throw new Error(body.error ?? `HTTP ${res.status}`);
@@ -535,11 +597,40 @@ function devMock<T>(command: string, args: any): Promise<T> {
             id: makeId(), restaurantId: MOCK_RID,
             orderId, productId, deviceId: MOCK_DID,
             quantity, unitPriceCents: product.priceCents,
+            productName: product.name, taxRatePct: product.taxRatePct,
             notes: notes ?? null, createdAt: ts(), updatedAt: ts(),
             deletedAt: null, syncedAt: null,
           });
         }
         recalcTotals(order, s.products);
+        return { ok: true, order: { ...order, items: [...order.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "update_order_item": {
+      const { orderId, itemId, quantity, notes } = args?.payload ?? {};
+      const result = mutate(s => {
+        const order = s.orders.find(o => o.id === orderId);
+        if (!order) return { ok: false, error: "Order not found" } as const;
+        const item = order.items.find(i => i.id === itemId);
+        if (!item) return { ok: false, error: "Item not found" } as const;
+        item.quantity  = quantity;
+        if (notes !== undefined) item.notes = notes;
+        item.updatedAt = ts();
+        recalcTotals(order, s.products);
+        return { ok: true, order: { ...order, items: [...order.items] } } as const;
+      });
+      return result.ok ? r(ok(result.order)) : r(err(result.error));
+    }
+
+    case "update_order_notes": {
+      const { orderId, notes } = args?.payload ?? {};
+      const result = mutate(s => {
+        const order = s.orders.find(o => o.id === orderId);
+        if (!order) return { ok: false, error: "Order not found" } as const;
+        order.notes     = notes ?? null;
+        order.updatedAt = ts();
         return { ok: true, order: { ...order, items: [...order.items] } } as const;
       });
       return result.ok ? r(ok(result.order)) : r(err(result.error));
@@ -595,6 +686,12 @@ function devMock<T>(command: string, args: any): Promise<T> {
     case "trigger_sync":
       return r(ok({ pushed: 0, pulled: 0 }));
 
+    case "get_sync_status":
+      return r(ok({
+        syncing: false, lastAttemptAt: ts(), lastSuccessAt: ts(),
+        lastError: null, lastPushed: 0, lastPulled: 0, lastRejected: 0,
+      }));
+
     default:
       return r(err(`Unknown command: ${command}`));
   }
@@ -605,7 +702,8 @@ function recalcTotals(order: Order, products: Product[]) {
   order.subtotalCents = active.reduce((s, i) => s + i.unitPriceCents * i.quantity, 0);
   order.taxCents = !order.applyGst ? 0 : active.reduce((s, i) => {
     const p = products.find(p => p.id === i.productId);
-    return s + Math.floor(i.unitPriceCents * i.quantity * (p?.taxRatePct ?? 0) / 100);
+    const rate = i.taxRatePct ?? p?.taxRatePct ?? 0;
+    return s + Math.floor(i.unitPriceCents * i.quantity * rate / 100);
   }, 0);
   order.totalCents = order.subtotalCents + order.taxCents;
 }

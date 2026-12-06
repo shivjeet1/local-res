@@ -8,7 +8,7 @@ A full-stack, monorepo-based Point of Sale (POS) and Restaurant Management Syste
 - **Advanced Admin Analytics Dashboard**: Real-time sales metrics, Recharts-powered 7-day revenue trend graphs, and top items list with one-tap CSV export.
 - **Kanban Kitchen Display System (KDS)**: Real-time, drag-and-drop full-screen KDS optimized for tablets, featuring live ticket age tracking and color-coded urgency alerts.
 - **GST Toggle**: Easily toggle GST calculations for individual orders directly from the POS cart with live recalculation and confirmation safeguards.
-- **Multi-Tenant Security**: Enforces automatic multi-tenancy scoping and soft deletes using Prisma extensions, strictly preserving data integrity.
+- **Multi-Tenant Security**: Explicit `restaurantId` scoping on every query, per-restaurant user emails, role guards on every command, and an append-only audit log. The API refuses to start without a strong `JWT_SECRET`.
 
 ## Project Structure
 This project is structured as an **npm workspace** monorepo:
@@ -42,6 +42,9 @@ There are two ways to run the application locally. **Method A (Docker Compose)**
 This project is configured for a seamless local development experience using Docker Compose and multi-stage Dockerfiles. The local setup mounts your source code directly into the container, allowing you to develop without repeatedly rebuilding images.
 
 ```bash
+# Docker Compose refuses to start without a strong API secret.
+export JWT_SECRET=$(openssl rand -hex 32)
+
 # Spin up Postgres, Backend (with hot-reload), and UI
 docker compose up --build
 ```
@@ -69,7 +72,12 @@ docker compose up --build
 
 ### Method B: Developing Individually (Without Docker)
 
-If you prefer to run services natively on your host machine, you will still need a running PostgreSQL database (which you can spin up via `docker compose up -d postgres`).
+If you prefer to run services natively on your host machine, you will still need a running PostgreSQL database. The compose file validates the API secret even when only Postgres is selected:
+
+```bash
+export JWT_SECRET=$(openssl rand -hex 32)
+docker compose up -d postgres
+```
 
 Before running the backend natively, you must generate the Prisma client:
 ```bash
@@ -115,7 +123,10 @@ To deploy the application to a Kubernetes cluster, apply the manifests in the `k
 
 #### Deployment
 ```bash
-# 1. Deploy the Secrets (Must be applied first!)
+# 1. Create the Secret from the template, fill in real values, then apply it.
+#    k8s/secrets.yaml is gitignored: never commit real credentials.
+cp k8s/secrets.example.yaml k8s/secrets.yaml
+$EDITOR k8s/secrets.yaml
 kubectl apply -f k8s/secrets.yaml
 
 # 2. Deploy the Database (PostgreSQL)

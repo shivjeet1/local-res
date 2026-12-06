@@ -20,6 +20,7 @@ model Restaurant {
   name      String
   slug      String   @unique
   timezone  String   @default("Asia/Kolkata")
+  currency  String   @default("₹")
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt       @map("updated_at")
   deletedAt DateTime?                 @map("deleted_at")
@@ -30,6 +31,7 @@ model Restaurant {
   tables     RestaurantTable[]
   orders     Order[]
   devices    Device[]
+  auditLogs  AuditLog[]
 
   @@map("restaurants")
 }
@@ -48,7 +50,7 @@ model User {
   id           String    @id
   restaurantId String    @map("restaurant_id")
   name         String
-  email        String    @unique
+  email        String
   passwordHash String    @map("password_hash")
   role         UserRole  @default(STAFF)
   createdAt    DateTime  @default(now()) @map("created_at")
@@ -58,6 +60,7 @@ model User {
   restaurant Restaurant @relation(fields: [restaurantId], references: [id])
   orders     Order[]
 
+  @@unique([restaurantId, email])
   @@index([restaurantId])
   @@index([deletedAt])
   @@map("users")
@@ -192,6 +195,8 @@ model OrderItem {
   deviceId       String    @map("device_id")
   quantity       Int       @default(1)
   unitPriceCents Int       @map("unit_price_cents")
+  productName    String    @default("") @map("product_name")
+  taxRatePct     Float     @default(0)  @map("tax_rate_pct")
   notes          String?
   createdAt      DateTime  @default(now()) @map("created_at")
   updatedAt      DateTime  @updatedAt       @map("updated_at")
@@ -204,4 +209,26 @@ model OrderItem {
   @@index([orderId])
   @@index([restaurantId])
   @@map("order_items")
+}
+
+// ─────────────────────────────────────────
+// AUDIT (append-only)
+// ─────────────────────────────────────────
+
+model AuditLog {
+  id           String   @id
+  restaurantId String   @map("restaurant_id")
+  userId       String?  @map("user_id")
+  action       String
+  entityType   String   @map("entity_type")
+  entityId     String   @map("entity_id")
+  before       Json?
+  after        Json?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id])
+
+  @@index([restaurantId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
 }
