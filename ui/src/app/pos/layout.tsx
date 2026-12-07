@@ -98,20 +98,14 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
     ];
   }
 
-  // Kitchen Display is full-screen, no global nav. Admins get the same
-  // immersive board plus a way back to the POS.
-  if (isKitchen || (isAdmin && pathname === "/pos/kitchen")) {
+  // Kitchen Display is full-screen, no global nav. Admins reach the same board
+  // through the regular admin nav, inside the normal shell.
+  if (isKitchen) {
     return (
       <div className="h-dvh flex bg-background overflow-hidden text-foreground selection:bg-accent/30">
         <div className="flex-1 min-w-0 overflow-hidden relative">
            {/* Floating controls for the immersive board */}
            <div className="absolute top-3 right-4 z-50 flex items-center gap-2">
-             {isAdmin && (
-               <button onClick={() => router.push("/pos")} title="Back to orders"
-                       className="h-10 px-4 flex items-center justify-center bg-surface-1 rounded-full shadow-md text-muted hover:text-foreground font-mono text-[10px] font-bold tracking-widest">
-                 ← ORDERS
-               </button>
-             )}
              <div className="bg-surface-1 rounded-full shadow-md">
                <SyncIndicator compact />
              </div>
