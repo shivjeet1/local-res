@@ -43,13 +43,13 @@ function AddProductForm({ categories, onSuccess }: {
     }
   }
 
-  const field = "w-full bg-black border text-[#f0f0f0] mono text-sm px-3 py-2 outline-none";
+  const field = "w-full bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none rounded";
   const fieldStyle = { borderColor: "var(--border-bright)", caretColor: "var(--accent)" };
 
   return (
     <form onSubmit={handleSubmit} className="p-4 border-b space-y-3"
           style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-      <div className="mono text-[10px] text-[#888] tracking-widest mb-2">ADD PRODUCT</div>
+      <div className="mono text-[10px] text-muted tracking-widest mb-2">ADD PRODUCT</div>
 
       <div className="grid grid-cols-2 gap-2">
         <input className={field} style={fieldStyle} placeholder="Product name *"
@@ -67,10 +67,10 @@ function AddProductForm({ categories, onSuccess }: {
       <input className={`${field} w-full`} style={fieldStyle} placeholder="Description (optional)"
              value={form.description} onChange={e => setForm(f => ({...f, description: e.target.value}))} />
 
-      {error && <div className="mono text-[11px] text-[#ef4444]">✗ {error}</div>}
+      {error && <div className="mono text-[11px] text-red-500">✗ {error}</div>}
 
       <button type="submit" disabled={create.isPending}
-              className="px-4 py-2 mono text-sm font-bold text-black disabled:opacity-50"
+              className="px-4 py-2 mono text-sm font-bold text-background disabled:opacity-50"
               style={{ background: "var(--accent)" }}>
         {create.isPending ? "SAVING..." : "+ ADD PRODUCT"}
       </button>
@@ -113,13 +113,13 @@ function EditProductForm({ product, categories, onClose }: {
     }
   }
 
-  const field = "w-full bg-black border text-[#f0f0f0] mono text-sm px-3 py-2 outline-none";
+  const field = "w-full bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none rounded";
   const fieldStyle = { borderColor: "var(--border-bright)", caretColor: "var(--accent)" };
 
   return (
     <form onSubmit={save} className="p-4 space-y-3 border-b"
           style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-      <div className="mono text-[10px] text-[#888] tracking-widest mb-2">EDIT PRODUCT</div>
+      <div className="mono text-[10px] text-muted tracking-widest mb-2">EDIT PRODUCT</div>
       <div className="grid grid-cols-2 gap-2">
         <input className={field} style={fieldStyle} placeholder="Product name" required
                value={form.name} onChange={e => setForm(f => ({...f, name: e.target.value}))} />
@@ -135,10 +135,10 @@ function EditProductForm({ product, categories, onClose }: {
       </div>
       <input className={`${field} w-full`} style={fieldStyle} placeholder="Description"
              value={form.description} onChange={e => setForm(f => ({...f, description: e.target.value}))} />
-      {error && <div className="mono text-[11px] text-[#ef4444]">✗ {error}</div>}
+      {error && <div className="mono text-[11px] text-red-500">✗ {error}</div>}
       <div className="flex gap-2">
         <button type="submit" disabled={update.isPending}
-                className="px-4 py-2 mono text-sm font-bold text-black disabled:opacity-50"
+                className="px-4 py-2 mono text-sm font-bold text-background disabled:opacity-50"
                 style={{ background: "var(--accent)" }}>
           {update.isPending ? "SAVING..." : "SAVE CHANGES"}
         </button>
@@ -165,7 +165,7 @@ function AddCategoryForm({ onDone }: { onDone: () => void }) {
     onDone();
   }
 
-  const field = "bg-black border text-[#f0f0f0] mono text-sm px-3 py-2 outline-none";
+  const field = "bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none rounded";
   const fieldStyle = { borderColor: "var(--border-bright)", caretColor: "var(--accent)" };
 
   return (
@@ -176,7 +176,7 @@ function AddCategoryForm({ onDone }: { onDone: () => void }) {
       <input className={`${field} w-20`} style={fieldStyle} placeholder="Sort" type="number"
              value={order} onChange={e => setOrder(e.target.value)} />
       <button type="submit" disabled={create.isPending}
-              className="px-3 py-2 mono text-xs font-bold text-black disabled:opacity-50"
+              className="px-3 py-2 mono text-xs font-bold text-background disabled:opacity-50"
               style={{ background: "var(--accent)" }}>
         {create.isPending ? "..." : "ADD"}
       </button>
@@ -258,11 +258,11 @@ export default function MenuPage() {
       {/* Product table */}
       <div className="flex-1 scrollable">
         {isLoading && (
-          <div className="p-6 mono text-[11px] text-[#444] animate-pulse">LOADING...</div>
+          <div className="p-6 mono text-[11px] text-muted animate-pulse">LOADING...</div>
         )}
 
         {/* Table header */}
-        <div className="grid grid-cols-12 px-4 py-2 mono text-[9px] text-[#444] tracking-widest border-b"
+        <div className="grid grid-cols-12 px-4 py-2 mono text-[9px] text-muted tracking-widest border-b"
              style={{ borderColor: "var(--border)" }}>
           <span className="col-span-3">NAME</span>
           <span className="col-span-3">CATEGORY</span>
@@ -280,18 +280,18 @@ export default function MenuPage() {
                    onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = "var(--surface-2)"}
                    onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = "transparent"}>
                 <div className="col-span-3">
-                  <div className="text-sm text-[#f0f0f0]">{product.name}</div>
+                  <div className="text-sm text-foreground">{product.name}</div>
                   {product.description && (
-                    <div className="mono text-[10px] text-[#444] truncate">{product.description}</div>
+                    <div className="mono text-[10px] text-muted truncate">{product.description}</div>
                   )}
                 </div>
-                <div className="col-span-3 mono text-[11px] text-[#888]">
+                <div className="col-span-3 mono text-[11px] text-muted">
                   {cat?.name ?? "—"}
                 </div>
                 <div className="col-span-2 text-right mono text-sm" style={{ color: "var(--accent)" }}>
                   {centsToDisplay(product.priceCents, "₹")}
                 </div>
-                <div className="col-span-1 text-right mono text-[11px] text-[#888]">
+                <div className="col-span-1 text-right mono text-[11px] text-muted">
                   {product.taxRatePct}%
                 </div>
                 <div className="col-span-1 text-center">
@@ -307,14 +307,12 @@ export default function MenuPage() {
                 <div className="col-span-2 flex justify-end gap-1">
                   <button
                     onClick={() => setEditingId(editingId === product.id ? null : product.id)}
-                    className="mono text-[11px] transition-opacity px-2 py-1"
-                    style={{ color: "var(--accent)" }}>
+                    className="mono text-[11px] rounded px-2 py-1 border border-accent-border text-accent hover:bg-accent-dim transition-colors">
                     EDIT
                   </button>
                   <button
                     onClick={() => { if (confirm(`Delete "${product.name}"?`)) deleteProduct.mutate(product.id); }}
-                    className="mono text-[11px] transition-opacity px-2 py-1"
-                    style={{ color: "#ef4444" }}>
+                    className="mono text-[11px] rounded px-2 py-1 border border-red-500/30 text-red-500 hover:bg-red-500/10 transition-colors">
                     DEL
                   </button>
                 </div>
@@ -331,7 +329,7 @@ export default function MenuPage() {
         })}
 
         {!isLoading && filtered.length === 0 && (
-          <div className="py-12 text-center mono text-[11px] text-[#444]">NO PRODUCTS</div>
+          <div className="py-12 text-center mono text-[11px] text-muted">NO PRODUCTS</div>
         )}
       </div>
     </div>

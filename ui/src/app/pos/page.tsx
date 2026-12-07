@@ -541,6 +541,7 @@ function CartPanel({
   const activeItems = order.items.filter((i: any) => !i.deletedAt);
   const canModify   = order.status === "OPEN" && user?.role !== "KITCHEN";
   const canVoid     = ["OPEN","SENT_TO_KITCHEN"].includes(order.status) && user?.role === "ADMIN";
+  const canMarkReady = order.status === "SENT_TO_KITCHEN" && user?.role === "ADMIN";
   const canDeliver  = order.status === "READY" && user?.role !== "KITCHEN";
   const canPay      = ["READY","DELIVERED"].includes(order.status) && user?.role !== "KITCHEN";
   const tableLabel  = order.tableId ? tableMap.get(order.tableId) : null;
@@ -674,6 +675,15 @@ function CartPanel({
             <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
             WAITING FOR KITCHEN
           </div>
+        )}
+        {canMarkReady && (
+          <button
+            onClick={() => updateStatus.mutate({ orderId: order.id, status: "READY" })}
+            disabled={updateStatus.isPending}
+            className="w-full py-4 rounded-xl font-bold font-mono text-[12px] tracking-wide text-white bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed transition-all hover:bg-emerald-500 hover:shadow-lg hover:shadow-emerald-500/20 active:scale-[0.98] focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2 focus:ring-offset-background flex items-center justify-center gap-2">
+            MARK READY
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
+          </button>
         )}
         {order.status === "READY" && (
           <div className="w-full py-3 rounded-xl font-mono text-[11px] font-bold text-center tracking-widest bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 animate-pulse flex items-center justify-center gap-2">

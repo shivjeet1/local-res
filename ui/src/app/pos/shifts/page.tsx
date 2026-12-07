@@ -125,11 +125,11 @@ export default function ShiftsPage() {
                 inputMode="decimal" value={floatAmount}
                 onChange={(e) => setFloatAmount(e.target.value)}
                 placeholder="0.00"
-                className="w-full bg-black border mono text-sm px-3 py-2 outline-none"
-                style={{ borderColor: "var(--border-bright)", color: "#f0f0f0" }} />
+                className="w-full bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none rounded"
+                style={{ borderColor: "var(--border-bright)" }} />
             </div>
             <button type="submit" disabled={openShift.isPending}
-                    className="px-5 py-2 mono text-sm font-bold text-black disabled:opacity-50"
+                    className="px-5 py-2 mono text-sm font-bold text-background disabled:opacity-50"
                     style={{ background: "var(--accent)" }}>
               {openShift.isPending ? "OPENING..." : "OPEN SHIFT"}
             </button>
@@ -155,7 +155,7 @@ export default function ShiftsPage() {
           {(history.data ?? []).map(shift => (
             <div key={shift.id} className="grid grid-cols-12 px-4 py-2.5 border-t mono text-[10px]"
                  style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
-              <span className="col-span-3" style={{ color: "#f0f0f0" }}>
+              <span className="col-span-3" style={{ color: "var(--foreground)" }}>
                 {new Date(shift.openedAt).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
               </span>
               <span className="col-span-3" style={{ color: "var(--text-muted)" }}>
@@ -226,7 +226,7 @@ function CurrentShift({
           {Object.entries(s.byMethod).map(([method, agg]) => (
             <div key={method} className="flex justify-between mono text-[11px] py-0.5">
               <span style={{ color: "var(--text-muted)" }}>{methodLabel(method)} × {agg.count}</span>
-              <span style={{ color: "#f0f0f0" }}>{money(agg.totalCents - agg.refundedCents)}</span>
+              <span style={{ color: "var(--foreground)" }}>{money(agg.totalCents - agg.refundedCents)}</span>
             </div>
           ))}
         </div>
@@ -248,19 +248,19 @@ function CurrentShift({
             inputMode="decimal" value={counted}
             onChange={(e) => onCounted(e.target.value)}
             placeholder="0.00"
-            className="w-full bg-black border mono text-sm px-3 py-2 outline-none"
-            style={{ borderColor: "var(--border-bright)", color: "#f0f0f0" }} />
+            className="w-full bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none rounded"
+            style={{ borderColor: "var(--border-bright)" }} />
         </div>
         <div>
           <label className="block mono text-[9px] tracking-widest mb-1" style={{ color: "var(--text-muted)" }}>NOTES</label>
           <textarea
             rows={2} value={notes}
             onChange={(e) => onNotes(e.target.value)}
-            className="w-full bg-black border mono text-sm px-3 py-2 outline-none resize-none"
-            style={{ borderColor: "var(--border-bright)", color: "#f0f0f0" }} />
+            className="w-full bg-surface-1 border text-foreground mono text-sm px-3 py-2 outline-none resize-none rounded"
+            style={{ borderColor: "var(--border-bright)" }} />
         </div>
         <button type="submit" disabled={closing}
-                className="w-full py-3 mono text-sm font-bold text-black disabled:opacity-50"
+                className="w-full py-3 mono text-sm font-bold text-background disabled:opacity-50"
                 style={{ background: "var(--accent)" }}>
           {closing ? "CLOSING..." : "CLOSE SHIFT & GENERATE Z"}
         </button>
@@ -273,7 +273,7 @@ function Stat({ label, value, highlight }: { label: string; value: string; highl
   return (
     <div>
       <div className="mono text-[9px] tracking-widest" style={{ color: "var(--text-muted)" }}>{label}</div>
-      <div className="mono text-[13px] font-bold" style={{ color: highlight ? "var(--accent)" : "#f0f0f0" }}>{value}</div>
+      <div className="mono text-[13px] font-bold" style={{ color: highlight ? "var(--accent)" : "var(--foreground)" }}>{value}</div>
     </div>
   );
 }
@@ -306,7 +306,7 @@ function ReportCard({ report, onClose }: { report: ShiftReport; onClose: () => v
       {Object.entries(summary.byMethod).map(([method, agg]) => (
         <div key={method} className="flex justify-between mono text-[11px]">
           <span style={{ color: "var(--text-muted)" }}>{methodLabel(method)} × {agg.count}</span>
-          <span style={{ color: "#f0f0f0" }}>{money(agg.totalCents)} (ref {money(agg.refundedCents)})</span>
+          <span style={{ color: "var(--foreground)" }}>{money(agg.totalCents)} (ref {money(agg.refundedCents)})</span>
         </div>
       ))}
     </div>

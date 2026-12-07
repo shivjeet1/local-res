@@ -84,6 +84,7 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
     navItems = [
       { href: "/pos/admin", label: "Dashboard", short: "DASH", exact: true },
       { href: "/pos", label: "Orders", short: "POS", exact: true },
+      { href: "/pos/kitchen", label: "Kitchen", short: "KDS" },
       { href: "/pos/menu", label: "Menu", short: "MENU" },
       { href: "/pos/admin/users", label: "Users", short: "USR" },
       { href: "/pos/shifts", label: "Shifts", short: "SHFT" },
@@ -97,13 +98,20 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
     ];
   }
 
-  // Kitchen Display is full-screen, no global nav
-  if (isKitchen) {
+  // Kitchen Display is full-screen, no global nav. Admins get the same
+  // immersive board plus a way back to the POS.
+  if (isKitchen || (isAdmin && pathname === "/pos/kitchen")) {
     return (
       <div className="h-dvh flex bg-background overflow-hidden text-foreground selection:bg-accent/30">
         <div className="flex-1 min-w-0 overflow-hidden relative">
-           {/* Add a floating logout/theme toggle for Kitchen */}
+           {/* Floating controls for the immersive board */}
            <div className="absolute top-3 right-4 z-50 flex items-center gap-2">
+             {isAdmin && (
+               <button onClick={() => router.push("/pos")} title="Back to orders"
+                       className="h-10 px-4 flex items-center justify-center bg-surface-1 rounded-full shadow-md text-muted hover:text-foreground font-mono text-[10px] font-bold tracking-widest">
+                 ← ORDERS
+               </button>
+             )}
              <div className="bg-surface-1 rounded-full shadow-md">
                <SyncIndicator compact />
              </div>
@@ -122,7 +130,7 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
 
   // Admin Sidebar vs Staff Top Nav
   const navLayoutClasses = isAdmin
-    ? "md:static md:w-[88px] md:h-full md:flex-col md:items-center md:py-8 md:gap-4 md:border-r md:border-t-0 w-full h-16 flex-row items-center justify-around border-t fixed bottom-0 left-0" // Sidebar on desktop, bottom bar on mobile
+    ? "md:static md:w-[88px] md:h-full md:flex-col md:items-center md:py-8 md:gap-4 md:overflow-y-auto md:border-r md:border-t-0 w-full h-16 flex-row items-center justify-around border-t fixed bottom-0 left-0" // Sidebar on desktop, bottom bar on mobile
     : "w-full h-16 flex-row items-center px-6 border-b fixed top-0 left-0 gap-4"; // Top nav for staff
 
   const contentPadding = isAdmin
@@ -147,7 +155,7 @@ export default function PosLayout({ children }: { children: React.ReactNode }) {
               onClick={() => router.push(item.href)}
               title={item.label}
               className={`flex items-center justify-center transition-all flex-shrink-0 rounded-xl focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-surface-1 ${
-                isAdmin ? 'w-14 h-12 md:w-12 md:h-12' : 'px-4 h-10'
+                isAdmin ? 'w-12 h-12 md:w-12 md:h-12' : 'px-4 h-10'
               } ${
                 active 
                   ? "bg-accent text-background shadow-md shadow-accent/20" 
