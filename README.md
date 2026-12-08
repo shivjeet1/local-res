@@ -104,9 +104,28 @@ npm run dev --workspace=ui
 npm run dev --workspace=tauri
 ```
 
+#### Terminal and API endpoint configuration
+
+The browser UI resolves the API base in this order:
+
+1. `window.__POS_API_URL__` — edit `ui/public/runtime-config.js` (loaded by the
+   app shell) or mount a container-specific copy.
+2. `localStorage.pos_api_url` — per-terminal override.
+3. `NEXT_PUBLIC_API_URL` — baked in at build time.
+
+Outside Tauri it falls back to port `4000` on the same host.
+
+The Tauri terminal resolves its cloud base from `LOCAL_RES_CLOUD_BASE`, then
+`<app-data>/cloud_base.txt`, then `http://localhost:4000`. Point a terminal at a
+staging API without rebuilding:
+
+```bash
+LOCAL_RES_CLOUD_BASE=https://pos.example.com npm run dev --workspace=tauri
+```
+
 ---
 
-## 2b. Testing
+## 3. Testing
 
 ```bash
 # TypeScript typecheck across shared/backend/UI
@@ -132,7 +151,7 @@ Postgres service container.
 
 ---
 
-## 3. Production Build & Cloud Deployment
+## 4. Production Build & Cloud Deployment
 
 The `Dockerfile`s in this project use multi-stage builds. Building them without specifying a target will automatically yield optimized, production-ready images.
 
@@ -142,8 +161,11 @@ The `Dockerfile`s in this project use multi-stage builds. Building them without 
 # Build production backend image
 docker build -t local-res-backend:latest -f backend/Dockerfile .
 
-# Build production UI image
-docker build -t local-res-ui:latest -f ui/Dockerfile .
+# Build production UI image. Pass the public API URL the browser will call;
+# it is baked into the static export at build time.
+docker build -t local-res-ui:latest \
+  --build-arg NEXT_PUBLIC_API_URL=https://api.example.com \
+  -f ui/Dockerfile .
 
 # Build Tauri Desktop App for production (produces installer in tauri/src-tauri/target/release/bundle/)
 npm run build --workspace=tauri
@@ -164,10 +186,15 @@ kubectl apply -f k8s/secrets.yaml
 # 2. Deploy the Database (PostgreSQL)
 kubectl apply -f k8s/database.yaml
 
-# 3. Deploy the Backend API
+# 3. Run migrations and seed data (one-off Job). The backend also runs
+#    `prisma migrate deploy` on start, but this job additionally seeds.
+kubectl apply -f k8s/migrate-job.yaml
+kubectl wait --for=condition=complete job/backend-migrate --timeout=120s
+
+# 4. Deploy the Backend API
 kubectl apply -f k8s/backend.yaml
 
-# 4. Deploy the Frontend UI
+# 5. Deploy the Frontend UI
 kubectl apply -f k8s/frontend.yaml
 ```
 
@@ -177,9 +204,16 @@ If you are using Minikube, run `eval $(minikube docker-env)` first so the images
 ```bash
 # 1. Rebuild the Docker images for production with your latest code
 docker build -t local-res-backend:latest -f backend/Dockerfile .
-docker build -t local-res-ui:latest -f ui/Dockerfile .
+docker build -t local-res-ui:latest \
+  --build-arg NEXT_PUBLIC_API_URL=https://api.example.com \
+  -f ui/Dockerfile .
 
-# 2. Restart the Kubernetes deployments to pull the fresh images
+# 2. Re-run migrations/seed if the schema changed
+kubectl delete job backend-migrate --ignore-not-found
+kubectl apply -f k8s/migrate-job.yaml
+kubectl wait --for=condition=complete job/backend-migrate --timeout=120s
+
+# 3. Restart the Kubernetes deployments to pull the fresh images
 kubectl rollout restart deployment/backend deployment/ui
 ```
 
