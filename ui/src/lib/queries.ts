@@ -303,6 +303,12 @@ export function useToggleGstMutation() {
       qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
       toast.info(`GST ${order.applyGst ? "applied" : "removed"}`);
     },
+    onError: (err: any) => {
+      // A concurrent payment can close the billing window. Refresh so the
+      // cart stops offering a stale toggle.
+      qc.invalidateQueries({ queryKey: QK.openOrders(restaurantId) });
+      toast.error(err.message || "Failed to update GST");
+    },
   });
 }
 

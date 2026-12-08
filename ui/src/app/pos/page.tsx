@@ -540,6 +540,8 @@ function CartPanel({
 
   const activeItems = order.items.filter((i: any) => !i.deletedAt);
   const canModify   = order.status === "OPEN" && user?.role !== "KITCHEN";
+  // GST is a billing decision that can change until payment, even after SEND.
+  const canToggleGst = !["COMPLETED", "VOIDED"].includes(order.status) && user?.role !== "KITCHEN";
   const canVoid     = ["OPEN","SENT_TO_KITCHEN"].includes(order.status) && user?.role === "ADMIN";
   const canMarkReady = order.status === "SENT_TO_KITCHEN" && user?.role === "ADMIN";
   const canDeliver  = order.status === "READY" && user?.role !== "KITCHEN";
@@ -620,11 +622,11 @@ function CartPanel({
               <button
                 role="switch"
                 aria-checked={order.applyGst !== false}
-                disabled={!canModify || toggleGst.isPending}
+                disabled={!canToggleGst || toggleGst.isPending}
                 onClick={() => {
                   const currentlyApplied = order.applyGst !== false;
                   if (currentlyApplied && order.taxCents > 0) {
-                    if (!confirm("Are you sure you want to remove GST from this order?")) return;
+                    if (!confirm("Remove GST from this order? The amount due will be recalculated.")) return;
                   }
                   toggleGst.mutate({ orderId: order.id, applyGst: !currentlyApplied });
                 }}

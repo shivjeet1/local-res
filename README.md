@@ -11,7 +11,7 @@ A full-stack, monorepo-based Point of Sale (POS) and Restaurant Management Syste
 - **Menu Management**: Create/edit products and categories, mark items 86/unavailable, and see the change on every terminal after sync.
 - **Advanced Admin Analytics Dashboard**: Real-time sales metrics, Recharts-powered 7-day revenue trend graphs, top items, discounts/refunds/net totals, and one-tap CSV export.
 - **Kanban Kitchen Display System (KDS)**: Real-time, drag-and-drop full-screen KDS optimized for tablets, featuring live ticket age tracking and color-coded urgency alerts.
-- **GST Toggle**: Easily toggle GST calculations for individual orders directly from the POS cart with live recalculation and confirmation safeguards.
+- **GST Toggle**: Toggle GST for an individual order from the POS cart with live recalculation, right up until payment is taken; every change is audited.
 - **Offline-First Sync**: Per-entity cursors, last-writer-wins conflict resolution, server timestamp clamping, and a dead-letter page for rejected rows with retry/dismiss.
 - **Secure Desktop Session**: The Tauri session lives in a Stronghold vault (Argon2-derived key), and realtime auth uses a short-lived WebSocket ticket instead of putting the session JWT in the URL.
 - **Multi-Tenant Security**: Explicit `restaurantId` scoping on every query, per-restaurant user emails, role guards on every command, and an append-only audit log. The API refuses to start without a strong `JWT_SECRET`.

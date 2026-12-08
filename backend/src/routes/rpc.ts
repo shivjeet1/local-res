@@ -12,7 +12,7 @@ import { createId } from "@paralleldrive/cuid2";
 import { broadcastToRestaurant } from "../realtime.js";
 import { audit } from "../audit.js";
 import {
-  assertOrderEditable, assertTransition, computeTotals, formatInvoiceNumber,
+  assertGstTogglable, assertOrderEditable, assertTransition, computeTotals, formatInvoiceNumber,
   assertTender, ORDER_STATUSES, PAYMENT_METHODS,
 } from "../domain/orders.js";
 import { HttpError } from "../lib/http-error.js";
@@ -380,19 +380,39 @@ export async function rpcRoutes(app: FastifyInstance) {
         case "toggle_order_gst": {
           const { payload } = ToggleGst.parse(args);
           const order = await loadOrder(payload.orderId, restaurantId);
-          assertOrderEditable(role, order.status);
+          assertGstTogglable(role, order.status);
 
+          let beforeApplyGst = order.applyGst;
           const updated = await prisma.$transaction(async (tx) => {
-            await tx.order.update({
-              where: { id: payload.orderId },
+            // Re-check inside the transaction: a different terminal may take
+            // payment between the load above and this write. GST belongs to
+            // the bill and must not mutate a COMPLETED row.
+            const current = await tx.order.findFirst({
+              where: { id: payload.orderId, restaurantId, deletedAt: null },
+              select: { status: true, applyGst: true },
+            });
+            if (!current) throw new HttpError(404, "Order not found");
+            if (current.status === "COMPLETED" || current.status === "VOIDED") {
+              throw new HttpError(409, `Order is ${current.status}; GST cannot be changed after payment`);
+            }
+            beforeApplyGst = current.applyGst;
+
+            const claim = await tx.order.updateMany({
+              where: {
+                id: payload.orderId, restaurantId, deletedAt: null,
+                status: { notIn: ["COMPLETED", "VOIDED"] },
+              },
               data: { applyGst: payload.applyGst, updatedAt: new Date(), syncedAt: new Date() },
             });
+            if (claim.count === 0) {
+              throw new HttpError(409, "Order is already paid; GST cannot be changed");
+            }
             return recalcTotals(tx, payload.orderId, restaurantId);
           });
 
           await audit({
             restaurantId, userId, action: "order.gst", entityType: "order",
-            entityId: payload.orderId, before: { applyGst: order.applyGst }, after: { applyGst: payload.applyGst },
+            entityId: payload.orderId, before: { applyGst: beforeApplyGst }, after: { applyGst: payload.applyGst },
           });
           broadcastToRestaurant(restaurantId, "order");
           return reply.send({ success: true, data: updated });

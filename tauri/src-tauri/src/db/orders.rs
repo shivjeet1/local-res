@@ -355,7 +355,7 @@ pub fn toggle_order_gst(
     apply_gst: bool,
 ) -> Result<Order, PosError> {
     let tx = conn.unchecked_transaction().map_err(PosError::Database)?;
-    ensure_editable(&tx, restaurant_id, role, order_id)?;
+    ensure_gst_toggleable(&tx, restaurant_id, role, order_id)?;
 
     let now = now_ms();
     tx.execute(
@@ -629,6 +629,23 @@ fn ensure_editable(
     Ok(())
 }
 
+/// GST may change until the order is paid, even after it leaves OPEN.
+fn ensure_gst_toggleable(
+    conn: &Connection,
+    restaurant_id: &str,
+    role: &UserRole,
+    order_id: &str,
+) -> Result<(), PosError> {
+    let status = load_status(conn, restaurant_id, order_id)?;
+    if !status.can_toggle_gst(role) {
+        return Err(PosError::Validation(format!(
+            "Order is {}; GST cannot be changed after payment or by kitchen users",
+            status.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Recompute exclusively from the immutable line snapshots. Never joins the
 /// current product row, so a menu repricing cannot rewrite an old order.
 fn recalculate_order_totals(conn: &Connection, order_id: &str) -> Result<(), PosError> {
@@ -841,5 +858,57 @@ mod tests {
         let parent = get_order(&conn, &second.id).unwrap();
         assert_eq!(parent.subtotal_cents, 10_000);
         assert_eq!(parent.total_cents, 10_500);
+    }
+
+    #[test]
+    fn gst_can_toggle_until_payment() {
+        let conn = setup();
+        let staff = UserRole::Staff;
+        let admin = UserRole::Admin;
+        let kitchen = UserRole::Kitchen;
+
+        let order = new_order(&conn);
+        let order = add_item(&conn, "r1", &staff, "d1", &AddItemPayload {
+            order_id: order.id.clone(), product_id: "p1".into(),
+            quantity: 1, notes: None,
+        }).unwrap();
+        assert_eq!(order.tax_cents, 500);
+
+        // Kitchen never handles money, even while the bill is editable.
+        assert!(toggle_order_gst(&conn, "r1", &kitchen, &order.id, false).is_err());
+
+        // GST can be removed after SEND and re-applied at READY.
+        let order = update_order_status(&conn, "r1", &admin, &UpdateOrderStatusPayload {
+            order_id: order.id.clone(), status: OrderStatus::SentToKitchen,
+        }).unwrap();
+        let order = toggle_order_gst(&conn, "r1", &staff, &order.id, false).unwrap();
+        assert!(!order.apply_gst);
+        assert_eq!(order.tax_cents, 0);
+        assert_eq!(order.total_cents, 10_000);
+
+        let order = update_order_status(&conn, "r1", &admin, &UpdateOrderStatusPayload {
+            order_id: order.id.clone(), status: OrderStatus::Ready,
+        }).unwrap();
+        let order = toggle_order_gst(&conn, "r1", &admin, &order.id, true).unwrap();
+        assert!(order.apply_gst);
+        assert_eq!(order.tax_cents, 500);
+
+        // It is still legal at DELIVERED, right up to payment.
+        let order = update_order_status(&conn, "r1", &staff, &UpdateOrderStatusPayload {
+            order_id: order.id.clone(), status: OrderStatus::Delivered,
+        }).unwrap();
+        let order = toggle_order_gst(&conn, "r1", &staff, &order.id, false).unwrap();
+        assert_eq!(order.total_cents, 10_000);
+
+        let paid = pay_order(&conn, "r1", &staff, &PayOrderPayload {
+            order_id: order.id.clone(),
+            payment_method: PaymentMethod::Cash,
+            tendered_cents: Some(10_000),
+        }).unwrap();
+        assert_eq!(paid.total_cents, 10_000);
+        assert_eq!(paid.change_cents, Some(0));
+
+        // The paid record is immutable.
+        assert!(toggle_order_gst(&conn, "r1", &admin, &paid.id, true).is_err());
     }
 }

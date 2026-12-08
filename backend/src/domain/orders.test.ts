@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertTransition, assertOrderEditable, canTransition } from "./orders.js";
+import {
+  assertGstTogglable, assertTransition, assertOrderEditable, canTransition,
+} from "./orders.js";
 
 test("kitchen can only move sent orders to ready", () => {
   assert.doesNotThrow(() => assertTransition("KITCHEN", "SENT_TO_KITCHEN", "READY"));
@@ -26,4 +28,14 @@ test("editing is limited to open orders and non-kitchen roles", () => {
   assert.doesNotThrow(() => assertOrderEditable("STAFF", "OPEN"));
   assert.throws(() => assertOrderEditable("STAFF", "SENT_TO_KITCHEN"), /only OPEN/);
   assert.throws(() => assertOrderEditable("KITCHEN", "OPEN"), /cannot modify/);
+});
+
+test("GST can change until payment, never after", () => {
+  for (const status of ["OPEN", "SENT_TO_KITCHEN", "READY", "DELIVERED"] as const) {
+    assert.doesNotThrow(() => assertGstTogglable("STAFF", status));
+    assert.doesNotThrow(() => assertGstTogglable("ADMIN", status));
+  }
+  assert.throws(() => assertGstTogglable("STAFF", "COMPLETED"), /after payment/);
+  assert.throws(() => assertGstTogglable("ADMIN", "VOIDED"), /after payment/);
+  assert.throws(() => assertGstTogglable("KITCHEN", "OPEN"), /cannot modify/);
 });

@@ -50,13 +50,28 @@ export function assertTransition(role: Role, from: OrderStatus, to: OrderStatus)
   }
 }
 
-/** Add/remove items, change GST, or repricing is only legal before SEND. */
+/** Add/remove items or repricing is only legal before SEND. */
 export function assertOrderEditable(role: Role, status: OrderStatus): void {
   if (role === "KITCHEN") {
     throw new HttpError(403, "Kitchen users cannot modify orders");
   }
   if (status !== "OPEN") {
     throw new HttpError(409, `Order is ${status}; only OPEN orders can be edited`);
+  }
+}
+
+/**
+ * GST is a pre-payment billing decision, not a kitchen instruction, so it may
+ * change until the bill is paid even after the order leaves OPEN. It must never
+ * change a completed or voided financial record, and kitchen never handles
+ * money.
+ */
+export function assertGstTogglable(role: Role, status: OrderStatus): void {
+  if (role === "KITCHEN") {
+    throw new HttpError(403, "Kitchen users cannot modify orders");
+  }
+  if (isTerminal(status)) {
+    throw new HttpError(409, `Order is ${status}; GST cannot be changed after payment`);
   }
 }
 

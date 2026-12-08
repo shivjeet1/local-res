@@ -192,9 +192,25 @@ test("two devices converge with clock skew, invoices, and splits", { skip: !RUN 
       current = result.updates.orders.find(o => o.id === order1)!;
       assert.equal(current.status, status);
     }
+
+    // ── 3a. GST may still change after READY; the cloud keeps money authority.
+    //         This is the offline path that used to freeze the flag at SEND. ──
     result = await push(deviceA, {
       orders: [orderRow({
-        id: order1, tableId, status: "COMPLETED", notes: "B note",
+        id: order1, tableId, status: "READY", notes: "B note", applyGst: false,
+        createdAt: t0, updatedAt: Math.max(Date.now(), current.updatedAt + 1),
+      })],
+    });
+    assert.deepEqual(result.rejected, []);
+    current = result.updates.orders.find(o => o.id === order1)!;
+    assert.equal(current.applyGst, false);
+    assert.equal(current.subtotalCents, 10000);
+    assert.equal(current.taxCents, 0);
+    assert.equal(current.totalCents, 10000);
+
+    result = await push(deviceA, {
+      orders: [orderRow({
+        id: order1, tableId, status: "COMPLETED", notes: "B note", applyGst: false,
         paymentMethod: "CASH", tenderedCents: 20000,
         createdAt: t0, updatedAt: Math.max(Date.now(), current.updatedAt + 1),
         paidAt: Date.now(),
@@ -203,7 +219,9 @@ test("two devices converge with clock skew, invoices, and splits", { skip: !RUN 
     assert.deepEqual(result.rejected, []);
     const paid = result.updates.orders.find(o => o.id === order1)!;
     assert.equal(paid.status, "COMPLETED");
-    assert.equal(paid.changeCents, 9500);
+    assert.equal(paid.applyGst, false);
+    assert.equal(paid.totalCents, 10000);
+    assert.equal(paid.changeCents, 10000);
     assert.match(paid.invoiceNumber ?? "", /^INV-\d{6}$/);
     assert.ok(paid.paidAt);
 
@@ -217,7 +235,7 @@ test("two devices converge with clock skew, invoices, and splits", { skip: !RUN 
     //         mutation without reopening the bill. ─────────────────────────
     result = await push(deviceA, {
       orders: [orderRow({
-        id: order1, tableId, status: "COMPLETED", notes: "B note",
+        id: order1, tableId, status: "COMPLETED", notes: "B note", applyGst: true,
         paymentMethod: "CASH", tenderedCents: 20000,
         refundedCents: 5000, refundedAt: Date.now(),
         refundReason: "cold food",
@@ -230,6 +248,8 @@ test("two devices converge with clock skew, invoices, and splits", { skip: !RUN 
     assert.equal(refundedOrder.refundedCents, 5000);
     assert.equal(refundedOrder.refundReason, "cold food");
     assert.equal(refundedOrder.status, "COMPLETED");
+    // Post-payment GST edits are ignored: the paid bill cannot be rewritten.
+    assert.equal(refundedOrder.applyGst, false);
 
     // A stale row with no refund must not erase the refund on other devices.
     result = await push(deviceB, {

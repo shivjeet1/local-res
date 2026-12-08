@@ -377,9 +377,11 @@ export async function syncRoutes(app: FastifyInstance) {
           continue;
         }
 
-        // Once an order leaves OPEN, only the status itself (and the void
-        // tombstone) may change. This prevents a status push from smuggling
-        // in edited notes, a different table, or a changed GST flag.
+        // Once an order leaves OPEN, notes, table, and device-computed totals
+        // are frozen. The GST flag is deliberately NOT frozen: it is a
+        // pre-payment billing decision, so an offline terminal may still switch
+        // it after SEND. Canonical totals are always recomputed below from the
+        // cloud line snapshots, so the device never supplies money.
         const orderUserId = existing
           ? existing.userId
           : ((await ownsUser(restaurantId, row.userId)) ? row.userId : userId);
@@ -414,7 +416,7 @@ export async function syncRoutes(app: FastifyInstance) {
           deviceId:      body.deviceId,
           status:        row.status,
           notes:         frozen ? existing!.notes : row.notes,
-          applyGst:      frozen ? existing!.applyGst : row.applyGst,
+          applyGst:      row.applyGst,
           subtotalCents: frozen ? existing!.subtotalCents : row.subtotalCents,
           taxCents:      frozen ? existing!.taxCents : row.taxCents,
           totalCents:    frozen ? existing!.totalCents : row.totalCents,
@@ -463,6 +465,14 @@ export async function syncRoutes(app: FastifyInstance) {
           await audit({
             restaurantId, userId, action: "sync.order.status", entityType: "order",
             entityId: saved.id, before: { status: existing.status }, after: { status: saved.status },
+          });
+        }
+        if (existing && existing.applyGst !== saved.applyGst) {
+          // Offline GST changes must be as traceable as online ones.
+          await audit({
+            restaurantId, userId, action: "sync.order.gst", entityType: "order",
+            entityId: saved.id,
+            before: { applyGst: existing.applyGst }, after: { applyGst: saved.applyGst },
           });
         }
       } catch (err) { reject("orders", row.id, err); }

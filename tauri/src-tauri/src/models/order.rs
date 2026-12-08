@@ -108,7 +108,13 @@ impl OrderStatus {
         !matches!(role, UserRole::Kitchen) && self == &OrderStatus::Open
     }
 
-    #[allow(dead_code)] // kept for reporting/refund flows
+    /// GST is a billing decision that may change until payment, even after the
+    /// order leaves OPEN. It is never legal on a terminal order or from the
+    /// kitchen role.
+    pub fn can_toggle_gst(&self, role: &UserRole) -> bool {
+        !matches!(role, UserRole::Kitchen) && !self.is_terminal()
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, OrderStatus::Completed | OrderStatus::Voided)
     }

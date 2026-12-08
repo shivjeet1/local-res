@@ -92,7 +92,8 @@ gaps. Do not add features on top of a broken sync protocol.
 - Two devices edit the same order offline; clocks ±1h; conflicts converge.
 - >500 changed rows; poisoned row; backend dies mid-push; restart mid-pull.
 - Every role attempts every command; every illegal transition is rejected.
-- Remove/GST/void after SEND, DELIVERED, COMPLETED.
+- Remove/void after SEND; GST remains togglable through DELIVERED; all edits
+  (including GST) rejected after COMPLETED.
 - Reports across midnight, DST, and restaurant timezone.
 - Tenant A pushes rows for B; A references B's table/order/product.
 - Fresh clone `docker compose up --build`; backend/UI production images; Tauri installer.
