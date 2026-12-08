@@ -376,6 +376,11 @@ export async function syncRoutes(app: FastifyInstance) {
           updates.orders.push(orderOut(existing));
           continue;
         }
+        // The status change itself is allowed, but a kitchen push must not
+        // smuggle a GST edit alongside it; only ADMIN/STAFF own billing.
+        if (role === "KITCHEN" && existing && existing.applyGst !== row.applyGst) {
+          throw new Error("Kitchen users cannot change GST");
+        }
 
         // Once an order leaves OPEN, notes, table, and device-computed totals
         // are frozen. The GST flag is deliberately NOT frozen: it is a
